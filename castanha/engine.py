@@ -21,7 +21,7 @@ from castanha.audio import (
     probe_duration_seconds,
 )
 from castanha.calendar import MeetingEvent
-from castanha.channel_transcription import transcribe_dual
+from castanha.channel_transcription import channel_of, transcribe_dual
 from castanha.capture_gate import capture_start
 from castanha.config import load_config
 from castanha.durability import atomic_write, write_json, meeting_lock, sync_directory, file_sha256
@@ -551,7 +551,7 @@ class CastanhaEngine:
         def transcrever(path: Path, duration_seconds: float):
             # A duração é a DO CANAL: o orçamento é consultado por envio, e o
             # segundo canal já enxerga o que o primeiro consumiu.
-            transcriber = selected[str(path)]
+            transcriber = selected[str(channel_of(path))]
             return transcriber.transcribe(path, mode="mic_only")
 
         return transcribe_dual(source, checkpoint_root, transcrever,

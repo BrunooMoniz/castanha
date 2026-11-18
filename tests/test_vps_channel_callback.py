@@ -123,6 +123,24 @@ class VpsChannelCallbackTests(unittest.TestCase):
         self.assertEqual(len(self.remote.calls), before)
         self.assertEqual({p.name: p.read_bytes() for p in checkpoints}, saved)
 
+    def test_channel_over_the_ceiling_goes_to_the_vps_in_parts(self):
+        # Cada parte tem ~0,33 s; a fala simulada cabe nela.
+        self.remote.set_reply({'text': 'fala', 'segments': [{'start': .05, 'end': .3, 'text': 'fala'}]})
+        with patch('castanha.channel_transcription.MAX_CHANNEL_SECONDS', 0.4):
+            self.stop_pending()
+            self.assertEqual(sum(args[0] == 'scp' for args, _ in self.remote.calls), 6,
+                             'três partes por canal sobem antes de devolver pending')
+            self.remote.completed(6)
+            self.resume()
+        self.assertEqual(self.job()['stage'], 'done')
+        self.assertEqual(sorted(p.name for p in (self.bronze / '.channels').rglob('*.json')),
+                         ['channel-0.json', 'channel-1.json'])
+        utterances = self.job()['utterances']
+        self.assertEqual(len(utterances), 6)
+        # Tempos na linha do canal inteiro: a terceira parte começa depois de 0,6 s.
+        self.assertEqual(sorted(round(u['start'], 2) for u in utterances if u['channel'] == 0), [0.05, 0.38, 0.72])
+        self.ingest.assert_called_once()
+
     def test_invalid_remote_segments_never_checkpoint_or_advance_and_can_retry(self):
         self.stop_pending()
         self.remote.completed(2)

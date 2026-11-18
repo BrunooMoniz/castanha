@@ -184,6 +184,12 @@ def _part(path: Path, index: int, size: float) -> Path:
     return target
 
 
+def channel_of(path: Path) -> Path:
+    """O arquivo do canal de onde veio a parte (ou o próprio canal)."""
+    prefix, _, rest = path.name.partition("-")
+    return path.with_name(rest) if prefix.startswith("part") and prefix[4:].isdigit() and rest else path
+
+
 def _transcribe_in_parts(path: Path, duration: float, transcribe_mono) -> TranscriptionResult:
     """Canal acima do teto vai em partes iguais; os tempos voltam para a linha do canal inteiro."""
     count = math.ceil(duration / MAX_CHANNEL_SECONDS)
