@@ -130,7 +130,7 @@ class TestRetryQueue(unittest.TestCase):
         child.poll.return_value = None
         with patch("castanha.retry.subprocess.Popen", return_value=child) as launch:
             scheduler = RetryScheduler()
-            scheduler.tick(now=100, capture_status="recording")
+            scheduler.tick(now=100, capture_status="processing")
             launch.assert_not_called()
             scheduler.tick(now=100, capture_status="idle")
             scheduler.tick(now=200, capture_status="idle")
@@ -139,6 +139,13 @@ class TestRetryQueue(unittest.TestCase):
             child.poll.return_value = 0
             scheduler.tick(now=201, capture_status="idle")
             self.assertEqual(launch.call_count, 2)
+
+    def test_scheduler_drains_while_recording_or_paused(self):
+        from castanha.retry import RetryScheduler
+        for status in ("recording", "paused"):
+            with patch("castanha.retry.subprocess.Popen") as launch:
+                RetryScheduler().tick(now=100, capture_status=status)
+                launch.assert_called_once()
 
     def test_second_worker_cannot_drain_while_first_holds_lock(self):
         from castanha.retry import drain_queue

@@ -128,7 +128,9 @@ class RetryScheduler:
             if code:
                 print(f"[Castanha] Rodada automática retornou {code}; pendências preservadas")
             self.child = None
-        if now < self.next_check or capture_status in ("recording", "paused"):
+        # Gravação em curso não segura a fila: a nota de uma reunião anterior pronta na VPS saía só
+        # depois da próxima reunião acabar (18/11: Daily pronta às 11h52, nota às 13h30).
+        if now < self.next_check:
             return
         if capture_status == "processing":
             # Só recuperar automaticamente um finalizador comprovadamente morto.

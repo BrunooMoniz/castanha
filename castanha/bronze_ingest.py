@@ -498,6 +498,9 @@ def submit_transcript_upload(checkpoint: Path, client) -> dict:
                   "error_type": type(exc).__name__,
                   "reason": "Origem excluída no servidor" if deleted else
                             "Ingestão não confirmada; pedido preservado para retomada"}
+        if not deleted:
+            # Sem o motivo o erro não tem diagnóstico; a mensagem do transporte não leva payload nem token.
+            result["detail"] = {"code": exc.code, "message": str(exc)[:200]}
     except Exception as exc:
         # Nada de payloads, transcrições ou credenciais no relatório de erro.
         result = {"status": "error", "error_type": type(exc).__name__,
