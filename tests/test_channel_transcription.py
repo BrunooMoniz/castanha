@@ -359,10 +359,37 @@ class ChannelTranscriptionTests(unittest.TestCase):
             self.assertAlmostEqual(medida, 1.0, delta=0.2)
         self.assertEqual([c["duration_seconds"] for c in result.raw_response["channels"]], duracoes)
 
-    def test_channel_over_the_ceiling_is_refused_before_reaching_the_provider(self):
-        with patch("castanha.channel_transcription.MAX_CHANNEL_SECONDS", 0.5):
-            with self.assertRaises(ValueError):
-                self.run_transcription(lambda *_: self.fail("teto estourado não envia áudio"))
+    def test_channel_over_the_ceiling_goes_in_parts_on_the_channel_timeline(self):
+        envios = []
+        def callback(path, duration):
+            channel = int(path.stem[-1])
+            envios.append((path.name, channel, duration))
+            texto = f"parte {len(envios)}"
+            return TranscriptionResult(texto, [Utterance("X", texto, 0.05, duration - 0.05)], "fixture", {})
+        with patch("castanha.channel_transcription.MAX_CHANNEL_SECONDS", 0.4):
+            result = self.run_transcription(callback)
+        # ~1 s por canal com teto de 0,4 s: três partes por canal, nenhuma acima do teto.
+        self.assertEqual([c for _, c, _ in envios], [0, 0, 0, 1, 1, 1])
+        self.assertTrue(all(name.startswith(f"part{i % 3}-") for i, (name, _, _) in enumerate(envios)))
+        self.assertTrue(all(d <= 0.4 + 0.05 for _, _, d in envios))
+        canal0 = [s for s in result.utterances if s.channel == 0]
+        self.assertEqual([s.text for s in canal0], ["parte 1", "parte 2", "parte 3"])
+        inicios = [s.start for s in canal0]
+        self.assertEqual(inicios, sorted(inicios))
+        self.assertGreater(canal0[2].start, 0.6)
+        # Retomada: o checkpoint do canal evita reenviar as partes.
+        self.run_transcription(lambda *_: self.fail("canal concluído não reenvia"))
+
+    def test_pending_part_still_submits_the_remaining_parts(self):
+        from castanha.transcription import TranscriptionPending
+        envios = []
+        def callback(path, duration):
+            envios.append(path.name)
+            raise TranscriptionPending("na fila")
+        with patch("castanha.channel_transcription.MAX_CHANNEL_SECONDS", 0.4):
+            with self.assertRaises(TranscriptionPending):
+                self.run_transcription(callback)
+        self.assertEqual(len(envios), 6)
         self.assertFalse(self.checkpoints())
 
     def test_budget_is_consulted_per_channel_and_refusal_keeps_the_first_one(self):

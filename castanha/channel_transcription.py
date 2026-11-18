@@ -31,7 +31,7 @@ NO_SPEECH_PROVIDER = "nenhum (sem fala reconhecida)"
 CHECKPOINT_VERSION = 4
 FINGERPRINT_VERSION = 1
 TIMESTAMP_TOLERANCE = 0.5
-# Teto por canal, não por gravação: dois canais são dois envios cobrados.
+# Teto por envio: canal mais longo vai em partes iguais abaixo dele (a VPS limita cada job a 3 h).
 MAX_CHANNEL_SECONDS = 3 * 3600
 
 
@@ -147,7 +147,7 @@ def _silent(path: Path) -> bool:
 
 
 def _guard_budget(entry, budget) -> float:
-    """Teto e orçamento POR CANAL: dois canais são dois envios cobrados.
+    """Orçamento POR CANAL: dois canais são dois envios cobrados.
 
     Recusar aqui deixa a gravação pendente com o áudio intacto, que é melhor do
     que descobrir o estouro depois de enviar. O canal já concluído fica no
@@ -156,12 +156,61 @@ def _guard_budget(entry, budget) -> float:
     duration = entry.get("duration_seconds")
     if duration is None:
         raise ValueError("Duração do canal desconhecida; não dá para aplicar o teto")
-    if duration > MAX_CHANNEL_SECONDS:
-        raise ValueError(f"Canal {entry['channel']} passa do teto de "
-                         f"{MAX_CHANNEL_SECONDS // 3600} h; nada foi enviado")
     if budget is not None and not budget.can_use_groq(duration):
         raise ValueError(f"Orçamento não cobre o canal {entry['channel']}; nada foi enviado")
     return duration
+
+
+def _part(path: Path, index: int, size: float) -> Path:
+    """Fatia `index` do canal, publicada com marcador como o próprio canal."""
+    # O dígito final do nome segue sendo o canal.
+    target = path.with_name(f"part{index}-{path.name}")
+    done = target.with_name(target.name + ".done")
+    if not (done.exists() and target.exists()):
+        done.unlink(missing_ok=True)
+        temporary = target.with_name(f".{target.stem}-{uuid.uuid4().hex}.flac")
+        try:
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(path),
+                 "-ss", f"{index * size:.6f}", "-t", f"{size:.6f}", "-map", "0:a:0",
+                 "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact",
+                 "-c:a", "flac", str(temporary)],
+                capture_output=True, check=True, timeout=600,
+            )
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        done.touch()
+    return target
+
+
+def _transcribe_in_parts(path: Path, duration: float, transcribe_mono) -> TranscriptionResult:
+    """Canal acima do teto vai em partes iguais; os tempos voltam para a linha do canal inteiro."""
+    count = math.ceil(duration / MAX_CHANNEL_SECONDS)
+    if count <= 1:
+        return transcribe_mono(path, duration)
+    size = duration / count
+    results, pending = [], None
+    for index in range(count):
+        part = _part(path, index, size)
+        try:
+            results.append((index * size, transcribe_mono(part, probe_duration_seconds(part))))
+        except TranscriptionPending as exc:
+            # Todas as partes entram na fila remota antes de devolver o controle.
+            pending = pending or exc
+    if pending is not None:
+        raise pending
+    spoken = [(offset, r) for offset, r in results
+              if not ((r.raw_response or {}).get("no_speech") is True and not r.text.strip())]
+    if not spoken:
+        return TranscriptionResult("", [], results[0][1].provider, {"no_speech": True, "parts": count})
+    providers = {r.provider for _, r in spoken}
+    if len(providers) != 1:
+        raise ValueError("Partes do canal com provedores diferentes; áudio preservado")
+    utterances = [Utterance(u.speaker, u.text, u.start + offset, u.end + offset)
+                  for offset, r in spoken for u in r.utterances]
+    return TranscriptionResult(" ".join(r.text for _, r in spoken), utterances, providers.pop(),
+                               {"parts": count})
 
 
 def _require_real_provider(provider) -> None:
@@ -277,7 +326,7 @@ def transcribe_dual(source: Path, checkpoint_root: Path, transcribe_mono, *,
             else:
                 duration = _guard_budget(entry, budget)
                 try:
-                    result = transcribe_mono(path, duration)
+                    result = _transcribe_in_parts(path, duration, transcribe_mono)
                 except TranscriptionPending as exc:
                     # Submit every independent channel before returning control:
                     # durable remote jobs keep running with the laptop offline.
