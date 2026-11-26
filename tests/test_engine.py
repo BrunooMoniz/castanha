@@ -422,7 +422,8 @@ class TestEngine(unittest.TestCase):
         self.assertTrue(engine.storage.get_meeting("r5")["can_retry"])
         # Segunda tentativa com a LLM de volta: nota gerada, pendência limpa.
         with patch("castanha.engine.get_transcriber") as get_t, patch("castanha.engine.notify"), \
-             patch.object(engine.summarizer, "_call_llm", return_value="# Resumo\n\nTexto bom."):
+             patch.object(engine.summarizer, "_call_llm",
+                          side_effect=lambda s, u, json_mode=False: '{"facts": []}' if json_mode else "# Resumo\n\nTexto bom."):
             res = engine.reprocess_meeting("r5")
         get_t.assert_not_called()
         self.assertEqual(res["status"], "success")
