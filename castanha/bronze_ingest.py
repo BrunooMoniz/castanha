@@ -583,12 +583,21 @@ def _synthesis_for(bronze: Path, slug: str, metadata: dict, silver_text, gold, n
     return build, build(datetime.now(timezone.utc).isoformat())
 
 
+def _nothing_to_send(bronze: Path, metadata: dict, checkpoints: dict) -> bool:
+    """Gravação muda ou sem fala, nunca entregue: estado final, senão a fila tenta para sempre."""
+    return (metadata.get("memory_recording_ids") == [] and not checkpoints
+            and not (bronze / ".brain-ingest" / TERMINAL_EVIDENCE).exists()
+            and not legacy_origin_ids(bronze))
+
+
 def bronze_needs_sync(bronze: Path, slug: str, metadata: dict, *, workspace, account_id=None,
                       endpoint="https://zinom.ai/mcp", token="", silver_text=None, gold=None) -> bool:
     """Um recibo antigo não conclui uma revisão alterada em disco."""
     try:
         directory = bronze / ".brain-ingest"
         checkpoints = _verify_terminal_receipts(directory, metadata)
+        if _nothing_to_send(bronze, metadata, checkpoints):
+            return False
         if json.loads((directory / "destination.json").read_bytes()) != frozen_destination(
                 endpoint=endpoint, token=token, workspace=workspace, account_id=account_id):
             return True
@@ -647,6 +656,9 @@ def ingest_current_recordings(bronze: Path, slug: str, metadata: dict, client, *
             checkpoints = _verify_terminal_receipts(directory, metadata)
             # Reunião legada: a transcrição já foi entregue pela recuperação;
             # aqui só a síntese, com aquelas entregas como origem.
+            if _nothing_to_send(bronze, metadata, checkpoints):
+                return {"status": "skipped", "source": {"transport": "bronze"},
+                        "reason": "Gravação sem fala; nada a enviar"}
             legacy = legacy_origin_ids(bronze)
             requests = [] if legacy else current_requests(bronze, slug, metadata, workspace=workspace, account_id=account_id)
             destination = frozen_destination(endpoint=client.endpoint, token=client.token,

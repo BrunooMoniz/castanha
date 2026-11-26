@@ -225,6 +225,24 @@ class TestBronzeCaller(unittest.TestCase):
         self.assertNotIn(str(self.bronze), result["errors"][0])
         self.assertEqual(self.client.calls, [])
 
+    def test_silent_recording_ends_as_nothing_to_send(self):
+        """Gravação muda (17/11): a ponte recusava e a fila tentava para sempre."""
+        write_json(self.bronze / ".jobs/native-fixture.json", {
+            "id": "native-fixture", "stage": "done", "transcript": "",
+            "provider": "nenhum (áudio em silêncio)", "recorded_at": "2026-11-17T09:31:00"})
+        meta = self.metadata()
+        meta.update(audio_status="sem_audio", transcription_provider="nenhum (áudio em silêncio)",
+                    memory_recording_ids=[],
+                    zinom={"status": "error", "source": {"transport": "bronze"},
+                           "errors": ["Ponte Bronze: Transcrição sem gravações de origem verificáveis"]})
+        meta["recordings"][0]["transcription_provider"] = "nenhum (áudio em silêncio)"
+        write_json(self.bronze / "metadata.json", meta)
+        (self.bronze / ".brain-ingest").mkdir()  # tentativas anteriores deixam a pasta, sem recibo
+        (self.bronze / ".brain-ingest/.processing.lock").touch()
+        self.assertEqual(sync_meeting("fixture", self.storage)["status"], "skipped")
+        self.assertEqual(self.client.calls, [])
+        self.assertEqual(pending_candidates(self.storage), [])
+
     def test_failed_item_does_not_block_queue(self):
         (self.bronze / ".jobs/native-fixture.json").write_text("corrupt")
         self.meeting("next")
