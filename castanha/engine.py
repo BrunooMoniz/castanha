@@ -211,11 +211,17 @@ class CastanhaEngine:
                     "start": existing.get("when") or datetime.now().isoformat(),
                     "attendees": existing.get("attendees", []),
                 }
+        evento = None
+        if not current_meeting_info and meeting_event:
+            evento = meeting_event.to_dict() if hasattr(meeting_event, "to_dict") else dict(meeting_event)
+            if not _reuniao_de_agora(evento):
+                # 20/11: "Gravar" na Daily das 13h30 às 10h08 ligou a Nora Daily ao evento errado.
+                # Evento longe de agora não vira a reunião, nem o título que veio com ele.
+                title = None if title == evento.get("title") else title
+                evento = None
         if not current_meeting_info:
-            if meeting_event:
-                current_meeting_info = (
-                    meeting_event.to_dict() if hasattr(meeting_event, "to_dict") else dict(meeting_event)
-                )
+            if evento:
+                current_meeting_info = evento
             elif title:
                 current_meeting_info = {
                     "title": title,

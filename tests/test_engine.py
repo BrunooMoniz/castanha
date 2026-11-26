@@ -125,6 +125,24 @@ class TestEngine(unittest.TestCase):
         self._next_meeting(comeca_em_min=-60, dura_min=24 * 60, all_day=True)
         self.assertEqual(self._start_sem_evento()["title"], "Reunião Avulsa")
 
+    def _start_com_evento(self, comeca_em_min):
+        # Como o "Gravar" da linha da agenda no painel: uid do evento e o título dele.
+        evento = self._next_meeting(comeca_em_min=comeca_em_min, dura_min=30)
+        engine = self._engine()
+        with patch("castanha.engine.notify"), patch("castanha.engine.is_default_source_muted", return_value=False):
+            return engine.start_recording(mode="dual", title=evento["title"], meeting_event=evento)
+
+    def test_start_com_evento_de_daqui_a_horas_nao_liga_o_evento(self):
+        """20/11: a Nora Daily gravada às 10h08 virou a Daily das 13h30."""
+        from castanha.state import StateManager
+        self.assertEqual(self._start_com_evento(comeca_em_min=200)["title"], "Reunião Avulsa")
+        self.assertIsNone(StateManager().read()["current_meeting"])
+
+    def test_start_com_evento_em_andamento_liga_o_evento(self):
+        from castanha.state import StateManager
+        self.assertEqual(self._start_com_evento(comeca_em_min=-5)["title"], "Nora Weekly")
+        self.assertEqual(StateManager().read()["current_meeting"]["uid"], "ev")
+
     def test_ciclo_completo_com_audio_bom(self):
         engine = self._engine()
         with patch("castanha.engine.notify"), patch("castanha.engine.is_default_source_muted", return_value=False):
