@@ -143,6 +143,15 @@ class TestEngine(unittest.TestCase):
         self.assertEqual(self._start_com_evento(comeca_em_min=-5)["title"], "Nora Weekly")
         self.assertEqual(StateManager().read()["current_meeting"]["uid"], "ev")
 
+    def test_aviso_do_daemon_ainda_liga_o_evento(self):
+        """O "Gravar" do aviso (2 min antes) manda um MeetingEvent, não um dict."""
+        from castanha.calendar import MeetingEvent
+        inicio = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=2)
+        evento = MeetingEvent("ev", "Nora Weekly", inicio, inicio + datetime.timedelta(minutes=30), [])
+        engine = self._engine()
+        with patch("castanha.engine.notify"), patch("castanha.engine.is_default_source_muted", return_value=False):
+            self.assertEqual(engine.start_recording(mode="dual", meeting_event=evento)["title"], "Nora Weekly")
+
     def test_ciclo_completo_com_audio_bom(self):
         engine = self._engine()
         with patch("castanha.engine.notify"), patch("castanha.engine.is_default_source_muted", return_value=False):

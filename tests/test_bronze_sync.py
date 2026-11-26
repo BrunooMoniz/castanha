@@ -240,6 +240,7 @@ class TestBronzeCaller(unittest.TestCase):
         (self.bronze / ".brain-ingest").mkdir()  # tentativas anteriores deixam a pasta, sem recibo
         (self.bronze / ".brain-ingest/.processing.lock").touch()
         self.assertEqual(sync_meeting("fixture", self.storage)["status"], "skipped")
+        self.assertEqual(self.metadata()["zinom"]["errors"], [])  # o painel não acusa falha antiga
         self.assertEqual(self.client.calls, [])
         self.assertEqual(pending_candidates(self.storage), [])
 
