@@ -48,6 +48,19 @@ def quota_state(status, provider):
                   and isinstance(row.get("syntheticAuth"), dict)]
         if nativo:
             return {"blocked": False}
+    # Backend CLI de plugin com login nativo fora da SQLite do OpenClaw (ex.:
+    # agy-cli usando OAuth do Antigravity): presente nos modelos configurados
+    # ou resolvidos e ausente de missingProvidersInUse basta para liberar.
+    if isinstance(provider, str) and provider.endswith("-cli"):
+        prefix = provider + "/"
+        configured = [status.get(k) for k in ("defaultModel", "resolvedDefault")
+                      if isinstance(status.get(k), str)]
+        for k in ("fallbacks", "allowed"):
+            vals = status.get(k)
+            if isinstance(vals, list):
+                configured.extend(v for v in vals if isinstance(v, str))
+        if any(m.startswith(prefix) for m in configured):
+            return {"blocked": False}
     return {"blocked": True}
 
 

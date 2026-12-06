@@ -59,6 +59,20 @@ class TestQuotaState(unittest.TestCase):
         status = _status([], [{"provider": "claude-cli", "effective": {"kind": "synthetic"}}])
         self.assertTrue(quota_state(status, "anthropic")["blocked"])
 
+    def test_agy_cli_configurado_e_fora_de_missing_nao_bloqueia(self):
+        status = _status([], [])
+        status["defaultModel"] = "agy-cli/gemini-4-neon-high"
+        status["fallbacks"] = ["anthropic/claude-opus-5-5", "agy-cli/gemini-4-carbon-high"]
+        self.assertFalse(quota_state(status, "agy-cli")["blocked"])
+
+    def test_agy_cli_em_missing_ou_nao_configurado_bloqueia(self):
+        status_missing = _status([], [], missing=["agy-cli"])
+        status_missing["defaultModel"] = "agy-cli/gemini-4-neon-high"
+        self.assertTrue(quota_state(status_missing, "agy-cli")["blocked"])
+        status_absent = _status([], [])
+        status_absent["defaultModel"] = "anthropic/claude-opus-5-5"
+        self.assertTrue(quota_state(status_absent, "agy-cli")["blocked"])
+
 
 class TestRemoteCommand(unittest.TestCase):
     def comando(self, provider="anthropic"):

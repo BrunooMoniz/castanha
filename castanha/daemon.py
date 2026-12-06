@@ -19,7 +19,8 @@ from castanha.engine import CastanhaEngine, notify
 from castanha.audio import read_audio_peak, capture_channel_peaks
 from castanha.i18n import t
 from castanha.state import StateManager
-from castanha.retry import RetryScheduler
+from castanha.retry import RetryScheduler, retry_work_signature
+from castanha.storage import MeetingStorage
 
 def pid_file():
     return get_state_dir() / "daemon.pid"
@@ -82,10 +83,19 @@ class CastanhaDaemon:
         self._agenda_thread = None
         self._agenda_result = None
         self._agenda_lock = threading.Lock()
+        storage = MeetingStorage()
         self.retry_scheduler = RetryScheduler(
-            enabled=self.config.get("sync", {}).get("auto_retry_enabled", False))
+            enabled=self.config.get("sync", {}).get("auto_retry_enabled", False),
+            idle_signature=lambda capture_status="idle", capture_slug=None: retry_work_signature(
+                storage, capture_status=capture_status, capture_slug=capture_slug),
+            scheduler_file=storage.bronze_dir / ".sync-scheduler.json",
+        )
         self._heartbeat_thread = None
-        self._next_heartbeat = 0.0
+        try:
+            startup_delay = max(0.0, float((self.config.get("zinom") or {}).get("heartbeat_startup_delay_sec", 45)))
+        except (TypeError, ValueError):
+            startup_delay = 45.0
+        self._next_heartbeat = time.time() + startup_delay
 
     def stop(self, *args):
         self.running = False
@@ -211,7 +221,8 @@ class CastanhaDaemon:
             state = self.state_mgr.read()
             self._apply_agenda_result(self._take_agenda_result())
             self.retry_scheduler.tick(capture_status=state.get("status", "idle"),
-                                      processing_pid=state.get("processing_pid"))
+                                      processing_pid=state.get("processing_pid"),
+                                      capture_slug=state.get("capture_slug"))
 
             # 1. Atualizador de cronômetro durante gravação
             if state.get("status") == "recording":

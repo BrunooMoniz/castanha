@@ -217,6 +217,59 @@ class TestRetryQueue(unittest.TestCase):
             adapter.assert_not_called()
         self.assertEqual((directory / "metadata.json").read_text(), "[]")
 
+    def test_drain_queue_refreshes_last_result_on_terminal_success(self):
+        from castanha.retry import drain_queue
+        from castanha.state import StateManager
+        directory = self.meeting("reuniao-x", title="Reuniao X", zinom={"status": "pending"})
+        state_dir = Path(self.temp.name) / "state"
+        state_dir.mkdir()
+        with patch("castanha.state.get_state_dir", return_value=state_dir):
+            mgr = StateManager()
+            mgr.write({"last_result": {"slug": "reuniao-x", "bronze_dir": str(directory),
+                                       "zinom": {"status": "pending"}, "problemas": ["pendente"]}})
+
+            def finish(slug, storage):
+                (directory / "metadata.json").write_text(
+                    json.dumps({"title": "Reuniao X", "processing_status": "complete",
+                                "zinom": {"status": "ok", "facts_ingested": 3}}),
+                    encoding="utf-8",
+                )
+                return {"slug": slug, "status": "ok"}
+
+            with patch("castanha.retry.sync_meeting", side_effect=finish):
+                drain_queue(self.storage, now=100, state_mgr=mgr)
+            updated = mgr.read()["last_result"]
+        self.assertEqual(updated["zinom"]["status"], "ok")
+        self.assertEqual(updated["problemas"], [])
+
+    def test_idle_scheduler_skips_subprocess_until_signature_or_due_or_sweep(self):
+        from castanha.retry import RetryScheduler
+        sched_file = self.storage.bronze_dir / ".sync-scheduler.json"
+        sched_file.write_text(json.dumps({"next_due_at": None, "updated_at": 1000}), encoding="utf-8")
+        sig = ["v1"]
+        child = Mock()
+        child.poll.return_value = 0
+        with patch("castanha.retry.subprocess.Popen", return_value=child) as launch:
+            scheduler = RetryScheduler(idle_signature=lambda **_: (sig[0],),
+                                       scheduler_file=sched_file, idle_sweep_sec=1800)
+            scheduler.tick(now=100, wall_now=1000)
+            self.assertEqual(launch.call_count, 1)
+            # Child exits cleanly -> next tick with unchanged signature skips subprocess
+            scheduler.tick(now=135, wall_now=1035)
+            self.assertEqual(launch.call_count, 1)
+            scheduler.tick(now=170, wall_now=1070)
+            self.assertEqual(launch.call_count, 1)
+            # Signature changes -> wakes up immediately
+            sig[0] = "v2"
+            scheduler.tick(now=205, wall_now=1105)
+            self.assertEqual(launch.call_count, 2)
+            # Child exits cleanly with a future next_due_at -> waits until due
+            sched_file.write_text(json.dumps({"next_due_at": 1500, "updated_at": 1105}), encoding="utf-8")
+            scheduler.tick(now=240, wall_now=1140)
+            self.assertEqual(launch.call_count, 2)
+            scheduler.tick(now=275, wall_now=1501)
+            self.assertEqual(launch.call_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

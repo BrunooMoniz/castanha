@@ -358,6 +358,18 @@ class ConferenciaComOZinomTest(unittest.TestCase):
         self.assertNotIn(TOKEN, err.getvalue())
         self.assertTrue(d._heartbeat_due(agora + 901))
 
+    def test_atrasa_primeiro_heartbeat_no_boot(self):
+        from castanha.daemon import CastanhaDaemon
+        with patch("castanha.daemon.load_config", return_value={"zinom": {"enabled": True, "token": TOKEN, "heartbeat_sec": 3600}}), \
+             patch("castanha.daemon.StateManager"), \
+             patch("castanha.daemon.CastanhaEngine"), \
+             patch("castanha.daemon.MeetingStorage") as mock_storage:
+            mock_storage.return_value.bronze_dir = Path("/tmp")
+            agora = time.time()
+            d = CastanhaDaemon()
+        self.assertFalse(d._heartbeat_due(agora + 10))
+        self.assertTrue(d._heartbeat_due(agora + 46))
+
 
 class DataDaAgendaNoEstadoTest(Base):
     def test_agenda_updated_at_e_a_hora_da_coleta(self):
