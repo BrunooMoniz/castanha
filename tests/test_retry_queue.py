@@ -271,5 +271,16 @@ class TestRetryQueue(unittest.TestCase):
             self.assertEqual(launch.call_count, 3)
 
 
+
+    def test_assinatura_ignora_escrita_do_proprio_sync_scheduler(self):
+        from castanha.retry import retry_work_signature, write_json
+        with tempfile.TemporaryDirectory() as tmp:
+            st = MeetingStorage(tmp)
+            st.bronze_dir.mkdir(parents=True, exist_ok=True)
+            sig_before = retry_work_signature(st)
+            write_json(st.bronze_dir / ".sync-scheduler.json", {"next_due_at": None, "updated_at": 1.0})
+            sig_after = retry_work_signature(st)
+            self.assertEqual(sig_before, sig_after)
+
 if __name__ == "__main__":
     unittest.main()

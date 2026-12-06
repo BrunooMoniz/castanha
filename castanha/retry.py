@@ -21,7 +21,7 @@ def retry_work_signature(storage=None, capture_status="idle", capture_slug=None)
     """Assinatura leve de mtime/tamanho para evitar subprocesso a cada 30s quando ocioso."""
     storage = storage or MeetingStorage()
     items = [capture_status, capture_slug]
-    for path in (get_config_file(), storage.bronze_dir, storage.silver_dir, storage.gold_dir):
+    for path in (get_config_file(), storage.silver_dir, storage.gold_dir):
         try:
             st = path.stat()
             items.append((str(path), st.st_mtime_ns, st.st_size))
@@ -231,7 +231,10 @@ class RetryScheduler:
                 print(f"[Castanha] Rodada automática retornou {code}; pendências preservadas")
                 self._last_clean_sig = None
             elif self.idle_signature is not None:
-                self._last_clean_sig = self._launched_sig
+                try:
+                    self._last_clean_sig = self.idle_signature(capture_status, capture_slug)
+                except Exception:
+                    self._last_clean_sig = self._launched_sig
                 self._next_safety_sweep = now + self.idle_sweep_sec
             self.child = None
         # Gravação em curso não segura a fila: a nota de uma reunião anterior pronta na VPS saía só
