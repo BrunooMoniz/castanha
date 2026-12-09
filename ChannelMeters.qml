@@ -34,39 +34,55 @@ Column {
                    muted: false, enabled: root.dual, tone: root.callColor}
             readonly property bool fresh: MeterLogic.isFresh(modelData.stamp, Math.max(root.nowMs, Date.now()), root.recording)
             readonly property bool live: fresh && modelData.enabled && !modelData.muted
+            readonly property real level: MeterLogic.visualLevel(modelData.peak)
             width: root.width
             height: Style.space(82)
             radius: Style.cornerRadius
             color: Qt.rgba(modelData.tone.r, modelData.tone.g, modelData.tone.b, 0.07)
             borderSpec: Border.controlSpec("normal", root.foreground, modelData.tone)
             opacity: modelData.enabled ? 1 : 0.55
-            Text {
-                anchors { left: parent.left; top: parent.top; margins: Style.space(9) }
-                text: channel.modelData.label
-                color: channel.modelData.tone
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
+
+            Row {
+                anchors { left: parent.left; top: parent.top; margins: Style.space(10) }
+                spacing: Style.space(6)
+                Rectangle {
+                    width: Style.space(6)
+                    height: width
+                    radius: width / 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: channel.live && channel.level > 0 ? channel.modelData.tone : Qt.rgba(channel.modelData.tone.r, channel.modelData.tone.g, channel.modelData.tone.b, 0.35)
+                }
+                Text {
+                    textFormat: Text.PlainText
+                    text: channel.modelData.label
+                    color: channel.modelData.tone
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                }
             }
             Text {
-                anchors { right: parent.right; top: parent.top; margins: Style.space(9) }
+                textFormat: Text.PlainText
+                anchors { right: parent.right; top: parent.top; margins: Style.space(10) }
                 text: !channel.modelData.enabled ? "Desativado" : channel.modelData.muted ? "Mudo"
                     : root.paused ? "Pausado" : !root.recording ? "Pronto"
-                    : !channel.fresh ? "Sem medição" : MeterLogic.visualLevel(channel.modelData.peak) > 0.15 ? "Recebendo áudio"
-                    : MeterLogic.visualLevel(channel.modelData.peak) > 0 ? "Áudio baixo" : "Silêncio"
-                color: root.foreground
+                    : !channel.fresh ? "Sem medição" : channel.level > 0.15 ? "Recebendo áudio"
+                    : channel.level > 0 ? "Áudio baixo" : "Silêncio"
+                color: channel.live && channel.level > 0.15 ? root.foreground : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.72)
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
             }
             ChannelWaveform {
-                anchors { left: parent.left; right: parent.right; bottom: parent.bottom; margins: Style.space(9); bottomMargin: Style.space(26) }
-                height: Style.space(25)
+                anchors { left: parent.left; right: parent.right; bottom: parent.bottom; margins: Style.space(10); bottomMargin: Style.space(26) }
+                height: Style.space(24)
                 peak: channel.live ? channel.modelData.peak : 0
                 active: channel.live
                 ink: channel.modelData.tone
+                reduceMotion: Style.reduceMotion
             }
             Text {
-                anchors { left: parent.left; right: parent.right; bottom: parent.bottom; margins: Style.space(9); bottomMargin: Style.space(6) }
+                textFormat: Text.PlainText
+                anchors { left: parent.left; right: parent.right; bottom: parent.bottom; margins: Style.space(10); bottomMargin: Style.space(7) }
                 text: channel.modelData.device
                 color: root.foreground
                 opacity: 0.72

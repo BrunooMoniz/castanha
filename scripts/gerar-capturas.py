@@ -259,6 +259,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 ShellRoot {
@@ -274,9 +275,9 @@ ShellRoot {
     WlrLayershell.layer: WlrLayer.Top
 
     // O painel lê `bar` para tema, fonte e posição, e chama run() nos botões.
-    property color foreground: Color.foreground
-    property color barForeground: Color.foreground
-    property color urgent: Color.urgent
+    property color foreground: Commons.Color.foreground
+    property color barForeground: Commons.Color.foreground
+    property color urgent: Commons.Color.urgent
     property string fontFamily: Style.font.family
     property string position: "top"
     function run(cmd) { console.log("CMD " + cmd) }

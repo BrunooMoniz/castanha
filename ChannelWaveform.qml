@@ -9,12 +9,13 @@ Item {
     property bool active: false
     property color ink: palette.highlight
     property int barCount: 26
+    property bool reduceMotion: false
     readonly property real targetLevel: active ? MeterLogic.visualLevel(peak) : 0
     property real displayedLevel: targetLevel
     SystemPalette { id: palette }
     implicitHeight: 30
     Behavior on displayedLevel {
-        NumberAnimation { duration: root.targetLevel > root.displayedLevel ? 65 : 160; easing.type: Easing.OutCubic }
+        NumberAnimation { duration: root.reduceMotion ? 0 : (root.targetLevel > root.displayedLevel ? 65 : 160); easing.type: Easing.OutCubic }
     }
     Row {
         anchors.fill: parent

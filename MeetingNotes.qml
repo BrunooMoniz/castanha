@@ -165,8 +165,8 @@ ColumnLayout {
     }
   }
 
-  Text { text: "Minhas anotações"; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.display; font.bold: true }
-  Text { Layout.fillWidth: true; text: "Escreva aqui o contexto, decisões e pontos importantes. Suas notas complementam o resumo sem alterar a transcrição."; wrapMode: Text.Wrap; color: root.muted; font.family: root.fontFamily; font.pixelSize: Style.font.subtitle }
+  Text { text: "Minhas anotações"; textFormat: Text.PlainText; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.heading; font.weight: Font.DemiBold }
+  Text { Layout.fillWidth: true; text: "Escreva aqui o contexto, decisões e pontos importantes. Suas notas complementam o resumo sem alterar a transcrição."; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.muted; font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall }
   OmarchyUi.BorderSurface {
     objectName: "meetingNotesSurface"
     Layout.fillWidth: true
@@ -177,7 +177,7 @@ ColumnLayout {
     borderSpec: Border.controlSpec(editor.activeFocus ? "focus" : editor.hovered ? "hover-cursor" : "normal", root.foreground, root.accent)
     ScrollView {
       anchors.fill: parent
-      anchors.margins: Style.space(8)
+      anchors.margins: Style.space(10)
       contentWidth: availableWidth
       clip: true
       TextArea {
@@ -188,12 +188,13 @@ ColumnLayout {
         text: root.text
         onTextChanged: root.edit(text)
         placeholderText: root.loading ? "Abrindo anotações…" : "O que vale lembrar desta reunião?"
+        placeholderTextColor: root.muted
         textFormat: TextEdit.PlainText
         wrapMode: TextEdit.Wrap
         color: root.foreground
-        selectionColor: root.accent
+        selectionColor: Style.selectionFillFor(root.foreground, root.accent)
         font.family: root.fontFamily
-        font.pixelSize: Math.round(Style.font.body * 4 / 3)
+        font.pixelSize: Math.round(Style.font.body * 1.15)
         background: null
         selectByMouse: true
       }
@@ -202,33 +203,44 @@ ColumnLayout {
   Text {
     Layout.fillWidth: true
     text: root.currentBuffer && root.currentBuffer.error ? root.currentBuffer.error : root.saving ? "Salvando…" : root.dirty ? "Alterações ainda não salvas" : root.loading ? "" : "Salvo no computador · Markdown"
-    textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.muted; font.family: root.fontFamily; font.pixelSize: Style.font.body
+    textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.currentBuffer && root.currentBuffer.error ? Commons.Color.urgent : root.muted; font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall
   }
   Flow {
     Layout.fillWidth: true
     Layout.preferredHeight: childrenRect.height
-    spacing: Style.space(8)
-    LibraryButton { text: root.saving ? "Salvando…" : "Salvar agora"; enabled: root.dirty && !root.saving; foreground: root.foreground; font.family: root.fontFamily; onClicked: root.saveNow() }
-    LibraryButton { objectName: "meetingNotesRegenerate"; text: regenerateProcess.running || root.regenerateAfterSave ? "Atualizando resumo…" : "Atualizar resumo com minhas notas"; enabled: !root.loading && !!root.text.trim() && !regenerateProcess.running && !root.regenerateAfterSave; foreground: root.foreground; font.family: root.fontFamily; onClicked: root.regenerate() }
-    LibraryButton { objectName: "meetingNotesReload"; text: "Recarregar"; enabled: !root.saving && !loadProcess.running; foreground: root.foreground; font.family: root.fontFamily; onClicked: root.requestReload() }
+    spacing: Style.spacing.controlGap
+    LibraryButton { text: root.saving ? "Salvando…" : "Salvar agora"; iconText: "󰆓"; accentEmphasis: root.dirty; enabled: root.dirty && !root.saving; foreground: root.foreground; accent: root.accent; font.family: root.fontFamily; onClicked: root.saveNow() }
+    LibraryButton { objectName: "meetingNotesRegenerate"; text: regenerateProcess.running || root.regenerateAfterSave ? "Atualizando resumo…" : "Atualizar resumo com minhas notas"; iconText: "󰑐"; enabled: !root.loading && !!root.text.trim() && !regenerateProcess.running && !root.regenerateAfterSave; foreground: root.foreground; accent: root.accent; font.family: root.fontFamily; onClicked: root.regenerate() }
+    LibraryButton { objectName: "meetingNotesReload"; subtle: true; text: "Recarregar"; enabled: !root.saving && !loadProcess.running; foreground: root.foreground; accent: root.accent; font.family: root.fontFamily; onClicked: root.requestReload() }
   }
-  ColumnLayout {
+  OmarchyUi.BorderSurface {
     Layout.fillWidth: true
     visible: root.reloadConfirmation
-    spacing: Style.space(8)
-    Text {
-      objectName: "meetingNotesReloadWarning"
-      Layout.fillWidth: true
-      text: "Recarregar substituirá seu rascunho pela versão salva. Copie o texto antes se quiser mantê-lo."
-      textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.subtitle
-    }
-    Flow {
-      Layout.fillWidth: true
-      Layout.preferredHeight: childrenRect.height
+    implicitHeight: reloadConfirmCol.implicitHeight + Style.space(20)
+    radius: Style.cornerRadius
+    color: Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.08)
+    borderSpec: Border.flat(Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.5), Style.normalBorderWidth)
+    ColumnLayout {
+      id: reloadConfirmCol
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.margins: Style.space(10)
       spacing: Style.space(8)
-      LibraryButton { id: keepDraft; objectName: "meetingNotesKeepDraft"; text: "Manter rascunho"; foreground: root.foreground; font.family: root.fontFamily; onClicked: root.reloadConfirmation = false }
-      LibraryButton { objectName: "meetingNotesConfirmReload"; text: "Recarregar versão salva"; enabled: !root.saving && !loadProcess.running; foreground: root.foreground; font.family: root.fontFamily; onClicked: root.reloadSaved() }
+      Text {
+        objectName: "meetingNotesReloadWarning"
+        Layout.fillWidth: true
+        text: "Recarregar substituirá seu rascunho pela versão salva. Copie o texto antes se quiser mantê-lo."
+        textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall
+      }
+      Flow {
+        Layout.fillWidth: true
+        Layout.preferredHeight: childrenRect.height
+        spacing: Style.spacing.controlGap
+        LibraryButton { id: keepDraft; objectName: "meetingNotesKeepDraft"; text: "Manter rascunho"; foreground: root.foreground; accent: root.accent; font.family: root.fontFamily; onClicked: root.reloadConfirmation = false }
+        LibraryButton { objectName: "meetingNotesConfirmReload"; text: "Recarregar versão salva"; enabled: !root.saving && !loadProcess.running; foreground: Commons.Color.urgent; accent: root.accent; font.family: root.fontFamily; onClicked: root.reloadSaved() }
+      }
     }
   }
-  Text { Layout.fillWidth: true; visible: !!root.regenerationMessage; text: root.regenerationMessage; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.subtitle }
+  Text { Layout.fillWidth: true; visible: !!root.regenerationMessage; text: root.regenerationMessage; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall }
 }

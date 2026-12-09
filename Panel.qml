@@ -42,7 +42,10 @@ Panel {
   // escuro a cor de estado clareia; em tema claro, escurece.
   readonly property bool darkPanel: (0.2126 * Commons.Color.popups.background.r + 0.7152 * Commons.Color.popups.background.g
                                      + 0.0722 * Commons.Color.popups.background.b) < 0.5
-  function contrasting(c) { return darkPanel ? Qt.lighter(c, 1.45) : Qt.darker(c, 1.25) }
+  function contrasting(c) {
+    if (darkPanel) return c.hslLightness < 0.55 ? Qt.lighter(c, 1.45) : c
+    return c.hslLightness > 0.48 ? Qt.darker(c, 1.25) : c
+  }
 
   // ---------------------------------------------------------------- estado
   property var stateData: ({})
@@ -592,6 +595,7 @@ Panel {
       visible: root.isBusy
       spacing: Style.space(7)
       Text {
+        textFormat: Text.PlainText
         text: root.glyph + " " + root.formatTime(root.elapsedSeconds)
         color: root.isPaused ? root.foreground : root.contrasting(root.urgent)
         font.family: root.fontFamily
@@ -604,6 +608,7 @@ Panel {
         peak: root.stateData.mic_peak || 0
         active: root.isRecording && !root.micMuted && AudioMeterLogic.isFresh(root.stateData.mic_peak_updated_at, Math.max(root.nowMs, Date.now()), true)
         ink: liveMeters.micColor
+        reduceMotion: Style.reduceMotion
       }
       ChannelWaveform {
         width: Style.space(30); height: Style.space(15); barCount: 7
@@ -612,6 +617,7 @@ Panel {
         peak: root.stateData.call_peak || 0
         active: root.isRecording && root.mode === "dual" && AudioMeterLogic.isFresh(root.stateData.call_peak_updated_at, Math.max(root.nowMs, Date.now()), true)
         ink: liveMeters.callColor
+        reduceMotion: Style.reduceMotion
       }
     }
     active: root.isRecording
@@ -705,10 +711,10 @@ Panel {
 
                 // Pulsa só enquanto grava: é o sinal de que está vivo.
                 SequentialAnimation on opacity {
-                  running: root.isRecording
+                  running: root.isRecording && !Style.reduceMotion
                   loops: Animation.Infinite
-                  NumberAnimation { to: 0.35; duration: 900; easing.type: Easing.InOutSine }
-                  NumberAnimation { to: 1.0; duration: 900; easing.type: Easing.InOutSine }
+                  NumberAnimation { to: 0.35; duration: Style.duration(900); easing.type: Easing.InOutSine }
+                  NumberAnimation { to: 1.0; duration: Style.duration(900); easing.type: Easing.InOutSine }
                   onRunningChanged: if (!running) parent.opacity = 1.0
                 }
               }
@@ -717,16 +723,13 @@ Panel {
         }
 
         // ---------- Aviso de microfone mudo ----------
-        Item {
+        BorderSurface {
           width: parent.width
           visible: root.micMuted
           implicitHeight: visible ? micWarn.implicitHeight + Style.space(16) : 0
-
-          Rectangle {
-            anchors.fill: parent
-            radius: Style.cornerRadius
-            color: root.alpha(root.contrasting(root.urgent), 0.12)
-          }
+          radius: Style.cornerRadius
+          color: root.alpha(root.contrasting(root.urgent), 0.12)
+          borderSpec: Border.flat(root.alpha(root.contrasting(root.urgent), 0.45), Style.normalBorderWidth)
 
           Row {
             id: micWarn
@@ -769,6 +772,7 @@ Panel {
           fontFamily: root.fontFamily
         }
         Text {
+          textFormat: Text.PlainText
           width: parent.width
           visible: !root.isBusy && !root.isProcessing
           text: "Microfone e chamada em canais separados"
@@ -782,12 +786,14 @@ Panel {
         Column {
           width: parent.width
           visible: !root.isProcessing
-          spacing: Style.space(3)
+          spacing: Style.space(4)
 
           PanelSectionHeader {
             width: parent.width
             text: I18N.t("panel.meeting_name", root.lang)
             foreground: root.foreground
+            color: root.dim
+            font.letterSpacing: 0.8
             fontFamily: root.fontFamily
           }
 
@@ -795,9 +801,10 @@ Panel {
             id: nomeField
             width: parent.width
             foreground: root.foreground
+            placeholderTextColor: root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.body
-            verticalPadding: Style.space(5)
+            verticalPadding: Style.space(6)
             placeholderText: root.isBusy ? I18N.t("field.rename_current", root.lang)
                                          : I18N.t("field.adhoc_name", root.lang)
 
@@ -838,7 +845,8 @@ Panel {
           iconText: root.isBusy ? "󰓛" : "󰻂"
           enabled: !root.isProcessing
           active: root.isBusy
-          foreground: root.foreground
+          foreground: root.isBusy ? root.contrasting(root.urgent) : root.foreground
+          accent: root.isBusy ? root.contrasting(root.urgent) : Commons.Color.accent
           fontFamily: root.fontFamily
           bordered: true
           onClicked: root.toggleRecording()
@@ -847,7 +855,7 @@ Panel {
         // ---------- Ações secundárias ----------
         Row {
           width: parent.width
-          spacing: Style.space(18)
+          spacing: Style.spacing.controlGap
           visible: root.isBusy || !!(root.meeting && root.meeting.conference_url)
 
           Button {
@@ -856,15 +864,21 @@ Panel {
             iconText: root.isPaused ? "󰐊" : "󰏤"
             foreground: root.foreground
             fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            bordered: true
+            anchors.verticalCenter: parent.verticalCenter
             onClicked: root.run(root.isPaused ? "castanha resume" : "castanha pause")
           }
 
-          PanelActionButton {
+          Button {
             visible: !!(root.meeting && root.meeting.conference_url)
+            text: I18N.t("btn.join_call", root.lang)
             iconText: "󰏌"
-            tooltipText: I18N.t("btn.join_call", root.lang)
             foreground: root.foreground
             fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            bordered: true
+            anchors.verticalCenter: parent.verticalCenter
             onClicked: {
               if (root.meeting && root.meeting.conference_url)
                 root.run("xdg-open " + root.shellQuote(root.meeting.conference_url))
@@ -877,6 +891,9 @@ Panel {
             tooltipText: I18N.t("btn.open_notes_folder", root.lang)
             foreground: root.foreground
             fontFamily: root.fontFamily
+            bordered: false
+            size: Style.spacing.controlHeight
+            anchors.verticalCenter: parent.verticalCenter
             onClicked: { root.openLibrary("") }
           }
         }
@@ -932,6 +949,8 @@ Panel {
             PanelSectionHeader {
               text: I18N.t("panel.upcoming_meetings", root.lang)
               foreground: root.foreground
+              color: root.dim
+              font.letterSpacing: 0.8
               fontFamily: root.fontFamily
               anchors.verticalCenter: parent.verticalCenter
               width: Math.max(0, parent.width - btnRefreshAgenda.width - Style.space(8))
@@ -951,11 +970,11 @@ Panel {
               onClicked: root.refreshAgenda()
 
               RotationAnimation on rotation {
-                running: root.refreshingAgenda
+                running: root.refreshingAgenda && !Style.reduceMotion
                 loops: Animation.Infinite
                 from: 0
                 to: 360
-                duration: 900
+                duration: Style.duration(900)
                 onRunningChanged: if (!running) btnRefreshAgenda.rotation = 0
               }
             }
@@ -995,6 +1014,7 @@ Panel {
         }
 
         Text {
+          textFormat: Text.PlainText
           width: parent.width
           visible: !!root.stateData.agenda_updated_at && !root.agendaError
           text: "Agenda atualizada " + Math.max(0, Math.floor((root.nowMs / 1000 - (Number(root.stateData.agenda_updated_at) || root.parseIso(root.stateData.agenda_updated_at) / 1000)) / 60)) + " min atrás"
@@ -1015,6 +1035,7 @@ Panel {
           MeetingRow { required property var modelData; width: parent.width; meeting: modelData }
         }
         Text {
+          textFormat: Text.PlainText
           width: parent.width
           visible: root.notesActionError !== "" || root.notesLoadError !== "" || (root.recentNotes.length === 0 && root.notesLoadedAt > 0)
           text: root.notesActionError || root.notesLoadError || "Suas reuniões aparecerão aqui após a primeira gravação."
@@ -1039,6 +1060,8 @@ Panel {
             width: parent.width
             text: I18N.t("panel.recent_notes", root.lang)
             foreground: root.foreground
+            color: root.dim
+            font.letterSpacing: 0.8
             fontFamily: root.fontFamily
           }
 
@@ -1079,11 +1102,18 @@ Panel {
       width: meetingRow.width
       implicitHeight: rowCol.implicitHeight + Style.space(8)
 
-      Rectangle {
+      BorderSurface {
         anchors.fill: parent
         radius: Style.cornerRadius
-        color: rowHover.containsMouse || meetingRow.aberta
-               ? root.alpha(root.foreground, 0.06) : "transparent"
+        color: meetingRow.aberta
+               ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+               : rowHover.containsMouse
+                 ? Style.hoverFillFor(root.foreground, Commons.Color.accent)
+                 : "transparent"
+        borderSpec: rowHover.containsMouse
+               ? Border.controlSpec("hover-cursor", root.foreground, Commons.Color.accent)
+               : Border.none()
+        Behavior on color { ColorAnimation { duration: Style.duration(80) } }
       }
 
       Column {
@@ -1140,7 +1170,7 @@ Panel {
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
-              Behavior on opacity { NumberAnimation { duration: 120 } }
+              Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
             }
 
             PanelActionButton {
@@ -1154,7 +1184,7 @@ Panel {
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
               onClicked: root.hideMeeting(meetingRow.meeting)
-              Behavior on opacity { NumberAnimation { duration: 120 } }
+              Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
             }
           }
         }
@@ -1233,6 +1263,8 @@ Panel {
               ? I18N.t("panel.participants_one", root.lang)
               : I18N.t("panel.participants_many", root.lang).replace("{n}", meetingRow.participantes.length)
         foreground: root.foreground
+        color: root.dim
+        font.letterSpacing: 0.8
         fontFamily: root.fontFamily
       }
 
@@ -1404,11 +1436,18 @@ Panel {
       width: noteRow.width
       implicitHeight: noteCabecalhoCol.implicitHeight + Style.space(8)
 
-      Rectangle {
+      BorderSurface {
         anchors.fill: parent
         radius: Style.cornerRadius
-        color: noteHover.containsMouse || noteRow.aberta || noteRow.noMenu
-               ? root.alpha(root.foreground, 0.06) : "transparent"
+        color: noteRow.aberta || noteRow.noMenu
+               ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+               : noteHover.containsMouse
+                 ? Style.hoverFillFor(root.foreground, Commons.Color.accent)
+                 : "transparent"
+        borderSpec: noteHover.containsMouse
+               ? Border.controlSpec("hover-cursor", root.foreground, Commons.Color.accent)
+               : Border.none()
+        Behavior on color { ColorAnimation { duration: Style.duration(80) } }
       }
 
       Column {
@@ -1458,7 +1497,7 @@ Panel {
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
-              Behavior on opacity { NumberAnimation { duration: 120 } }
+              Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
             }
 
             // Segunda chance para reprocessar upload / transcrição que falhou
@@ -1475,7 +1514,7 @@ Panel {
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
               onClicked: root.retryMeeting(noteRow.note ? noteRow.note.slug : "")
-              Behavior on opacity { NumberAnimation { duration: 120 } }
+              Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
             }
 
             // Segunda chance para a reunião que não entrou no Zinom.
@@ -1491,12 +1530,13 @@ Panel {
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
               onClicked: root.syncMeeting(noteRow.note ? noteRow.note.slug : "")
-              Behavior on opacity { NumberAnimation { duration: 120 } }
+              Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
             }
           }
         }
 
         Text {
+          textFormat: Text.PlainText
           width: parent.width
           visible: !noteRow.aberta
           text: noteRow.note ? [root.formatWhen(noteRow.note.when), noteRow.note.duration_seconds > 0 ? root.formatDuration(noteRow.note.duration_seconds) : ""].filter(function(value) { return value }).join(" · ") : ""
@@ -1508,6 +1548,7 @@ Panel {
 
         // Subtítulo quando fechado: resumo de duração / status / participantes
         Text {
+          textFormat: Text.PlainText
           width: parent.width
           visible: !noteRow.aberta
           text: (noteRow.reprocessando || noteRow.sincronizando) ? "Retomando etapa pendente…" : StageStatus.status(noteRow.note).label
@@ -1534,7 +1575,9 @@ Panel {
 
       PanelActionButton {
         anchors.right: parent.right
+        anchors.rightMargin: Style.space(4)
         anchors.top: parent.top
+        anchors.topMargin: Style.space(3)
         iconText: "⋯"
         tooltipText: "Ações da reunião"
         foreground: root.foreground
@@ -1565,6 +1608,7 @@ Panel {
         visible: noteRow.renomeando
         width: parent.width
         foreground: root.foreground
+        placeholderTextColor: root.dim
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         verticalPadding: Style.space(4)
@@ -1748,13 +1792,16 @@ Panel {
           width: parent.width
           text: I18N.t("panel.summary", root.lang)
           foreground: root.foreground
+          color: root.dim
+          font.letterSpacing: 0.8
           fontFamily: root.fontFamily
         }
 
-        Rectangle {
+        BorderSurface {
           width: parent.width
-          implicitHeight: summaryText.implicitHeight + Style.space(12)
-          color: root.alpha(root.foreground, 0.04)
+          implicitHeight: summaryText.implicitHeight + Style.space(14)
+          color: Style.normalFillFor(root.foreground, Commons.Color.accent)
+          borderSpec: Border.flat(root.alpha(root.foreground, 0.12), Style.normalBorderWidth)
           radius: Style.cornerRadius
 
           Text {
@@ -1763,7 +1810,7 @@ Panel {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(6)
+            anchors.margins: Style.space(7)
             text: noteRow.note && noteRow.note.summary_preview ? noteRow.note.summary_preview : ""
             color: root.foreground
             font.family: root.fontFamily
@@ -1787,6 +1834,8 @@ Panel {
                 ? I18N.t("panel.participants_one", root.lang)
                 : I18N.t("panel.participants_many", root.lang).replace("{n}", noteRow.participantes.length)
           foreground: root.foreground
+          color: root.dim
+          font.letterSpacing: 0.8
           fontFamily: root.fontFamily
         }
 
@@ -1853,6 +1902,8 @@ Panel {
                 : (noteRow.gravacoes.length === 0 ? I18N.t("recordings.header_zero", root.lang)
                                                  : I18N.t("recordings.header_many", root.lang).replace("{n}", noteRow.gravacoes.length))
           foreground: root.foreground
+          color: root.dim
+          font.letterSpacing: 0.8
           fontFamily: root.fontFamily
         }
 

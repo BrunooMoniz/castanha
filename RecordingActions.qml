@@ -126,49 +126,67 @@ ColumnLayout {
           Text { Layout.fillWidth: true; text: "Gravação " + (index + 1); color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.body; textFormat: Text.PlainText }
           Text { Layout.fillWidth: true; text: LibraryLogic.clock(modelData.duration_seconds) + " · " + (modelData.size_bytes / (1024 * 1024)).toFixed(1) + " MB"; color: root.foreground; opacity: 0.7; font.family: root.fontFamily; font.pixelSize: Style.font.caption; textFormat: Text.PlainText }
         }
-        LibraryButton { objectName: "recordingListen" + index; text: "Ouvir"; foreground: root.foreground; font.family: root.fontFamily; onClicked: root.listen(index) }
-        LibraryButton { objectName: "recordingMove" + index; text: "Mover…"; visible: root.moveEnabled; enabled: !root.busy; foreground: root.foreground; font.family: root.fontFamily; onClicked: { root.armedFile = ""; root.moveTarget = ""; root.movingFile = modelData.id } }
-        LibraryButton { objectName: "recordingExclude" + index; text: "Excluir"; enabled: !root.busy; foreground: root.foreground; font.family: root.fontFamily; onClicked: { root.cancelMove(); root.armedFile = modelData.id } }
+        LibraryButton { objectName: "recordingListen" + index; text: "Ouvir"; iconText: "󰐊"; foreground: root.foreground; accent: root.accent; font.family: root.fontFamily; onClicked: root.listen(index) }
+        LibraryButton { objectName: "recordingMove" + index; subtle: true; text: "Mover…"; visible: root.moveEnabled; enabled: !root.busy; foreground: root.foreground; accent: root.accent; font.family: root.fontFamily; onClicked: { root.armedFile = ""; root.moveTarget = ""; root.movingFile = modelData.id } }
+        LibraryButton { objectName: "recordingExclude" + index; subtle: true; text: "Excluir"; enabled: !root.busy; foreground: root.foreground; accent: root.accent; font.family: root.fontFamily; onClicked: { root.cancelMove(); root.armedFile = modelData.id } }
       }
     }
   }
-  ColumnLayout {
+  OmarchyUi.BorderSurface {
     Layout.fillWidth: true
     visible: !!root.movingFile
-    spacing: Style.space(6)
-    Text { Layout.fillWidth: true; text: "Mover esta gravação para outra reunião? Ela sai desta reunião (uma cópia fica guardada) e a transcrição, o resumo e a entrega ao Zinom das duas reuniões são refeitos automaticamente." + (root.remoteCleanupRequired ? " O conteúdo que esta reunião já enviou ao Zinom será retirado." : ""); textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.body }
-    OmarchyUi.Dropdown {
-      objectName: "recordingMoveTarget"
-      Layout.fillWidth: true
-      showLabel: false
-      options: root.moveOptions
-      value: root.moveTarget
-      foreground: root.foreground; accent: root.accent; fontFamily: root.fontFamily
-      onChanged: function(value) { root.moveTarget = String(value) }
-    }
-    TextField {
-      id: moveTitleField
-      objectName: "recordingMoveTitle"
-      Layout.fillWidth: true
-      visible: root.moveTarget === "__new__"
-      placeholderText: "Título da nova reunião"
-      color: root.foreground; font.family: root.fontFamily; selectByMouse: true
-      background: OmarchyUi.BorderSurface { color: Style.controlFill(moveTitleField.activeFocus, moveTitleField.hovered, root.foreground, root.accent); radius: Style.cornerRadius; borderSpec: Border.controlSpec(moveTitleField.activeFocus ? "focus" : "normal", root.foreground, root.accent) }
-    }
-    Flow {
-      Layout.fillWidth: true; Layout.preferredHeight: childrenRect.height; spacing: Style.spacing.controlGap
-      LibraryButton { objectName: "recordingCancelMove"; text: "Manter aqui"; foreground: root.foreground; onClicked: root.cancelMove() }
-      LibraryButton { objectName: "recordingConfirmMove"; text: "Mover gravação"; foreground: root.foreground; enabled: !root.busy && root.canMove; onClicked: root.move() }
+    implicitHeight: moveCol.implicitHeight + Style.space(20)
+    radius: Style.cornerRadius
+    color: Style.hoverFillFor(root.foreground, root.accent)
+    borderSpec: Border.controlSpec("normal", root.foreground, root.accent)
+    ColumnLayout {
+      id: moveCol
+      anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: Style.space(10)
+      spacing: Style.space(8)
+      Text { Layout.fillWidth: true; text: "Mover esta gravação para outra reunião? Ela sai desta reunião (uma cópia fica guardada) e a transcrição, o resumo e a entrega ao Zinom das duas reuniões são refeitos automaticamente." + (root.remoteCleanupRequired ? " O conteúdo que esta reunião já enviou ao Zinom será retirado." : ""); textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall }
+      OmarchyUi.Dropdown {
+        objectName: "recordingMoveTarget"
+        Layout.fillWidth: true
+        showLabel: false
+        options: root.moveOptions
+        value: root.moveTarget
+        foreground: root.foreground; accent: root.accent; fontFamily: root.fontFamily
+        onChanged: function(value) { root.moveTarget = String(value) }
+      }
+      TextField {
+        id: moveTitleField
+        objectName: "recordingMoveTitle"
+        Layout.fillWidth: true
+        visible: root.moveTarget === "__new__"
+        placeholderText: "Título da nova reunião"
+        placeholderTextColor: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.66)
+        color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.body; selectByMouse: true
+        background: OmarchyUi.BorderSurface { color: Style.controlFill(moveTitleField.activeFocus, moveTitleField.hovered, root.foreground, root.accent); radius: Style.cornerRadius; borderSpec: Border.controlSpec(moveTitleField.activeFocus ? "focus" : "normal", root.foreground, root.accent) }
+      }
+      Flow {
+        Layout.fillWidth: true; Layout.preferredHeight: childrenRect.height; spacing: Style.spacing.controlGap
+        LibraryButton { objectName: "recordingCancelMove"; subtle: true; text: "Manter aqui"; foreground: root.foreground; accent: root.accent; font.family: root.fontFamily; onClicked: root.cancelMove() }
+        LibraryButton { objectName: "recordingConfirmMove"; accentEmphasis: true; text: "Mover gravação"; foreground: root.foreground; accent: root.accent; font.family: root.fontFamily; enabled: !root.busy && root.canMove; onClicked: root.move() }
+      }
     }
   }
-  ColumnLayout {
+  OmarchyUi.BorderSurface {
     Layout.fillWidth: true
     visible: !!root.armedFile
-    Text { Layout.fillWidth: true; text: "Excluir esta gravação da reunião? Ela deixará de ser usada na transcrição, no resumo e nos insights. " + (root.recordings.length === 1 ? "A reunião ficará sem áudio." : "Depois, reprocesse os áudios restantes.") + " Uma cópia será guardada para recuperação." + (root.remoteCleanupRequired ? " A retirada do conteúdo já enviado ao Zinom não poderá ser desfeita." : ""); textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.body }
-    Flow {
-      Layout.fillWidth: true; Layout.preferredHeight: childrenRect.height; spacing: Style.spacing.controlGap
-      LibraryButton { objectName: "recordingCancelExclude"; text: "Manter gravação"; foreground: root.foreground; onClicked: root.armedFile = "" }
-      LibraryButton { objectName: "recordingConfirmExclude"; text: "Excluir da reunião"; foreground: root.foreground; enabled: !root.busy; onClicked: root.exclude() }
+    implicitHeight: excludeCol.implicitHeight + Style.space(20)
+    radius: Style.cornerRadius
+    color: Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.08)
+    borderSpec: Border.flat(Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.5), Style.normalBorderWidth)
+    ColumnLayout {
+      id: excludeCol
+      anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: Style.space(10)
+      spacing: Style.space(8)
+      Text { Layout.fillWidth: true; text: "Excluir esta gravação da reunião? Ela deixará de ser usada na transcrição, no resumo e nos insights. " + (root.recordings.length === 1 ? "A reunião ficará sem áudio." : "Depois, reprocesse os áudios restantes.") + " Uma cópia será guardada para recuperação." + (root.remoteCleanupRequired ? " A retirada do conteúdo já enviado ao Zinom não poderá ser desfeita." : ""); textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall }
+      Flow {
+        Layout.fillWidth: true; Layout.preferredHeight: childrenRect.height; spacing: Style.spacing.controlGap
+        LibraryButton { objectName: "recordingCancelExclude"; subtle: true; text: "Manter gravação"; foreground: root.foreground; accent: root.accent; font.family: root.fontFamily; onClicked: root.armedFile = "" }
+        LibraryButton { objectName: "recordingConfirmExclude"; text: "Excluir da reunião"; foreground: Commons.Color.urgent; accent: root.accent; font.family: root.fontFamily; enabled: !root.busy; onClicked: root.exclude() }
+      }
     }
   }
   Flow {

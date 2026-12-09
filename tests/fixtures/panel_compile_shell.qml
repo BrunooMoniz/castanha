@@ -110,7 +110,7 @@ ShellRoot {
       if (panelWindow) {
         panelWindow.WlrLayershell.keyboardFocus = WlrKeyboardFocus.None
         panelWindow.mask = noInput
-        panelWindow.focusTarget.activateRequested()
+        panelWindow.focusTarget.activateRequested(0)
       }
       root.checar(root.lastCommand === "", "ativação genérica iniciou gravação")
 
