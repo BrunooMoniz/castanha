@@ -13,6 +13,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui as OmarchyUi
 import "LibraryLogic.js" as LibraryLogic
+import "i18n.js" as I18N
 
 FloatingWindow {
   id: root
@@ -52,11 +53,26 @@ FloatingWindow {
   property bool dayEventsQueued: false
   // Agentes que recebem notas (config `agents`). Consultado ao abrir e depois de cada pedido, nunca no relógio.
   property var agents: []
+  property var labels: []
+  property string labelFilter: ""
+  property bool managingLabels: false
+  property string newLabelName: ""
+  property string newLabelColor: "accent"
+  property string editingLabelId: ""
+  property string editingLabelName: ""
+  property string editingLabelColor: "accent"
+  property string deleteLabelArmed: ""
+  property string labelsFeedback: ""
+  property var setupInfo: ({transcription_ready: true, llm_ready: true, needs_setup: false, config_exists: true})
+  property string viewMode: "meetings"
+  property string settingsSection: "models"
+  readonly property string lang: I18N.resolveLanguage(Quickshell.env("CASTANHA_LANG"))
+  readonly property bool dark: LibraryLogic.isDarkColor(background)
   property real pendingSeek: -1
   property bool playWhenReady: false
   readonly property color muted: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.66)
   readonly property color faint: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.07)
-  readonly property var filteredMeetings: LibraryLogic.filtered(meetings, query, statusFilter)
+  readonly property var filteredMeetings: LibraryLogic.filtered(meetings, query, statusFilter, labelFilter)
   readonly property var historyRows: LibraryLogic.historyRows(filteredMeetings)
   property string transcriptQuery: ""
   readonly property var transcriptTurns: LibraryLogic.turns(current ? current.segments : [], transcriptQuery)
@@ -75,11 +91,13 @@ FloatingWindow {
     [LibraryLogic.plainNotes(current.summary), current.decisions.length ? "Decisões\n" + current.decisions.join("\n") : "",
      current.action_items.length ? "Próximos passos\n" + current.action_items.join("\n") : ""].filter(function(x) { return x }).join("\n\n")
 
+  function tr(key) { return I18N.t(key, lang) }
   function showMeeting(slug) {
     // O fechamento nativo pode ocultar o backing window sem zerar o
     // estado interno do wrapper. Reafirme false antes de reabrir.
     if (!root.backingWindowVisible) root.visible = false
     root.minimized = false
+    root.viewMode = "meetings"
     root.visible = true
     Qt.callLater(function() {
       var window = root.contentItem.Window.window
@@ -87,7 +105,68 @@ FloatingWindow {
     })
     refreshHistory()
     refreshAgents()
+    refreshLabels()
+    refreshSetup()
     if (slug) selectMeeting(String(slug))
+  }
+  function showSettings(section) {
+    if (!root.backingWindowVisible) root.visible = false
+    root.minimized = false
+    root.settingsSection = section ? String(section) : "models"
+    root.viewMode = "settings"
+    root.visible = true
+    Qt.callLater(function() {
+      var window = root.contentItem.Window.window
+      if (window) window.requestActivate()
+    })
+    refreshHistory()
+    refreshLabels()
+    refreshSetup()
+    if (settingsView) settingsView.load()
+  }
+  function refreshLabels() {
+    if (labelsListProcess.running) return
+    labelsListProcess.command = cliCommand.concat(["labels", "list", "--json"])
+    labelsListProcess.running = true
+  }
+  function refreshSetup() {
+    if (setupStatusProcess.running) return
+    setupStatusProcess.command = cliCommand.concat(["status", "--json"])
+    setupStatusProcess.running = true
+  }
+  function createCatalogLabel() {
+    var clean = newLabelName.trim()
+    if (!clean || labelMutateProcess.running) return
+    labelsFeedback = ""
+    labelMutateProcess.actionKind = "create"
+    labelMutateProcess.command = cliCommand.concat(["labels", "create", "--color", newLabelColor, "--json", "--", clean])
+    labelMutateProcess.running = true
+  }
+  function startEditLabel(item) {
+    if (!item) return
+    editingLabelId = item.id
+    editingLabelName = item.name
+    editingLabelColor = item.color || "accent"
+    deleteLabelArmed = ""
+    labelsFeedback = ""
+  }
+  function saveEditLabel() {
+    var clean = editingLabelName.trim()
+    if (!editingLabelId || !clean || labelMutateProcess.running) return
+    labelsFeedback = ""
+    labelMutateProcess.actionKind = "rename"
+    labelMutateProcess.command = cliCommand.concat(["labels", "rename", "--name", clean, "--color", editingLabelColor, "--json", "--", editingLabelId])
+    labelMutateProcess.running = true
+  }
+  function deleteCatalogLabel(id) {
+    if (!id || labelMutateProcess.running) return
+    if (deleteLabelArmed !== id) { deleteLabelArmed = id; return }
+    deleteLabelArmed = ""
+    labelsFeedback = ""
+    labelMutateProcess.actionKind = "delete"
+    labelMutateProcess.deletedId = id
+    labelMutateProcess.command = cliCommand.concat(["labels", "delete", "--json", "--", id])
+    labelMutateProcess.running = true
   }
   function refreshAgents() {
     if (agentsProcess.running) return
@@ -108,6 +187,7 @@ FloatingWindow {
     audioError = ""
     copyFeedback = ""
     selectedSlug = slug
+    viewMode = "meetings"
     currentTab = 0
     showRawTranscript = false
     transcriptSearch.text = ""
@@ -268,6 +348,62 @@ FloatingWindow {
     }
   }
   Process {
+    id: labelsListProcess
+    objectName: "libraryLabelsListProcess"
+    stdout: StdioCollector {}
+    onExited: function(code) {
+      try {
+        var result = JSON.parse(stdout.text)
+        if (code === 0 && result.status === "ok" && Array.isArray(result.labels)) {
+          root.labels = result.labels
+          if (root.labelFilter && !result.labels.some(function(item) { return item.id === root.labelFilter })) {
+            root.labelFilter = ""
+          }
+        }
+      } catch (error) {}
+    }
+  }
+  Process {
+    id: labelMutateProcess
+    objectName: "libraryLabelMutateProcess"
+    property string actionKind: ""
+    property string deletedId: ""
+    stdout: StdioCollector {}
+    onExited: function(code) {
+      try {
+        var result = JSON.parse(stdout.text)
+        if (code !== 0 || result.status !== "ok") throw new Error(result.message || root.tr("labels.error"))
+        if (actionKind === "create") {
+          root.newLabelName = ""
+          root.labelsFeedback = root.tr("labels.created")
+        } else if (actionKind === "rename") {
+          root.editingLabelId = ""
+          root.labelsFeedback = root.tr("labels.updated")
+        } else if (actionKind === "delete") {
+          if (root.labelFilter === deletedId) root.labelFilter = ""
+          if (root.editingLabelId === deletedId) root.editingLabelId = ""
+          root.labelsFeedback = root.tr("labels.deleted")
+        }
+        root.refreshLabels()
+        root.refreshHistory()
+        if (root.selectedSlug) root.startDetail()
+      } catch (error) {
+        root.labelsFeedback = String(error.message || "") || root.tr("labels.error")
+      }
+    }
+  }
+  Process {
+    id: setupStatusProcess
+    objectName: "librarySetupStatusProcess"
+    stdout: StdioCollector {}
+    onExited: function(code) {
+      try {
+        var result = JSON.parse(stdout.text)
+        if (code === 0 && result && result.setup) root.setupInfo = result.setup
+      } catch (error) {}
+    }
+  }
+  Process {
     id: createNoteProcess
     stdout: StdioCollector {}
     onExited: function(code) {
@@ -409,6 +545,212 @@ FloatingWindow {
             }
           }
         }
+        // Filtro por labels + gestão compacta de labels na barra lateral
+        ColumnLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(6)
+            Text {
+              Layout.fillWidth: true
+              text: root.tr("labels.title")
+              textFormat: Text.PlainText
+              color: root.muted
+              font.family: root.readingFontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              font.letterSpacing: 0.9
+            }
+            LibraryButton {
+              objectName: "libraryManageLabelsBtn"
+              subtle: !root.managingLabels
+              selected: root.managingLabels
+              implicitHeight: Style.space(22)
+              text: root.managingLabels ? root.tr("labels.close_manage") : root.tr("labels.manage")
+              foreground: root.foreground; accent: root.accent
+              font.family: root.readingFontFamily; font.pixelSize: Style.font.caption
+              onClicked: { root.managingLabels = !root.managingLabels; root.deleteLabelArmed = ""; root.editingLabelId = ""; root.labelsFeedback = "" }
+            }
+          }
+          Flow {
+            objectName: "libraryLabelFilterFlow"
+            visible: root.labels.length > 0
+            Layout.fillWidth: true
+            spacing: Style.space(5)
+            OmarchyUi.BorderSurface {
+              implicitWidth: allLblTxt.implicitWidth + Style.space(14)
+              implicitHeight: Style.space(22)
+              radius: Style.cornerRadius
+              color: root.labelFilter === "" ? Style.selectedFillFor(root.foreground, root.accent) : Style.normalFillFor(root.foreground, root.accent)
+              borderSpec: Border.flat(root.labelFilter === "" ? root.accent : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.16), Style.normalBorderWidth)
+              Text {
+                id: allLblTxt
+                anchors.centerIn: parent
+                text: root.tr("labels.all")
+                textFormat: Text.PlainText
+                color: root.foreground
+                font.family: root.readingFontFamily
+                font.pixelSize: Style.font.caption
+                font.weight: root.labelFilter === "" ? Font.DemiBold : Font.Normal
+              }
+              MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.labelFilter = "" }
+            }
+            Repeater {
+              model: root.labels
+              delegate: OmarchyUi.BorderSurface {
+                id: filterChip
+                required property var modelData
+                objectName: "libraryLabelFilter_" + modelData.id
+                readonly property bool active: root.labelFilter === modelData.id
+                readonly property color tone: LibraryLogic.labelColor(modelData.color, root.accent, root.foreground, Commons.Color.warning, Commons.Color.urgent, root.dark)
+                implicitWidth: filterChipRow.implicitWidth + Style.space(14)
+                implicitHeight: Style.space(22)
+                radius: Style.cornerRadius
+                color: active ? Qt.rgba(tone.r, tone.g, tone.b, root.dark ? 0.28 : 0.18) : Style.normalFillFor(root.foreground, root.accent)
+                borderSpec: Border.flat(active ? tone : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.16), Style.normalBorderWidth)
+                Row {
+                  id: filterChipRow
+                  anchors.centerIn: parent
+                  spacing: Style.space(5)
+                  Rectangle { width: Style.space(6); height: width; radius: width / 2; color: filterChip.tone; anchors.verticalCenter: parent.verticalCenter }
+                  Text { text: filterChip.modelData.name; textFormat: Text.PlainText; color: root.foreground; font.family: root.readingFontFamily; font.pixelSize: Style.font.caption; font.weight: filterChip.active ? Font.DemiBold : Font.Normal; anchors.verticalCenter: parent.verticalCenter }
+                }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.labelFilter = filterChip.active ? "" : filterChip.modelData.id }
+              }
+            }
+          }
+          // Gerenciador de labels (criar, renomear, cor semântica, excluir com confirmação)
+          OmarchyUi.BorderSurface {
+            objectName: "libraryLabelManager"
+            visible: root.managingLabels
+            Layout.fillWidth: true
+            implicitHeight: mgrCol.implicitHeight + Style.space(18)
+            radius: Style.cornerRadius
+            color: Style.hoverFillFor(root.foreground, root.accent)
+            borderSpec: Border.controlSpec("normal", root.foreground, root.accent)
+            ColumnLayout {
+              id: mgrCol
+              anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+              anchors.margins: Style.space(9)
+              spacing: Style.space(8)
+              TextField {
+                id: newLabelField
+                objectName: "libraryNewLabelInput"
+                Layout.fillWidth: true
+                text: root.newLabelName
+                placeholderText: root.tr("labels.new_placeholder")
+                placeholderTextColor: root.muted
+                color: root.foreground
+                selectionColor: Style.selectionFillFor(root.foreground, root.accent)
+                font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall
+                selectByMouse: true
+                onTextEdited: root.newLabelName = text
+                onAccepted: root.createCatalogLabel()
+                background: OmarchyUi.BorderSurface { color: Style.controlFill(newLabelField.activeFocus, newLabelField.hovered, root.foreground, root.accent); radius: Style.cornerRadius; borderSpec: Border.controlSpec(newLabelField.activeFocus ? "focus" : "normal", root.foreground, root.accent) }
+              }
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Style.space(6)
+                Flow {
+                  Layout.fillWidth: true
+                  spacing: Style.space(4)
+                  Repeater {
+                    model: LibraryLogic.LABEL_COLOR_TOKENS
+                    Rectangle {
+                      required property string modelData
+                      readonly property bool sel: root.newLabelColor === modelData
+                      width: Style.space(15); height: width; radius: width / 2
+                      color: LibraryLogic.labelColor(modelData, root.accent, root.foreground, Commons.Color.warning, Commons.Color.urgent, root.dark)
+                      border.width: sel ? 2 : 0
+                      border.color: root.foreground
+                      MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.newLabelColor = parent.modelData }
+                    }
+                  }
+                }
+                LibraryButton {
+                  objectName: "libraryCreateLabelBtn"
+                  accentEmphasis: true
+                  implicitHeight: Style.space(24)
+                  text: root.tr("btn.create")
+                  enabled: root.newLabelName.trim() !== "" && !labelMutateProcess.running
+                  foreground: root.foreground; accent: root.accent
+                  font.family: root.readingFontFamily; font.pixelSize: Style.font.caption
+                  onClicked: root.createCatalogLabel()
+                }
+              }
+              Repeater {
+                model: root.labels
+                ColumnLayout {
+                  id: mgrRow
+                  required property var modelData
+                  Layout.fillWidth: true
+                  spacing: Style.space(4)
+                  OmarchyUi.PanelSeparator { Layout.fillWidth: true; foreground: root.foreground }
+                  RowLayout {
+                    visible: root.editingLabelId !== mgrRow.modelData.id
+                    Layout.fillWidth: true
+                    spacing: Style.space(6)
+                    Rectangle {
+                      width: Style.space(7); height: width; radius: width / 2
+                      color: LibraryLogic.labelColor(mgrRow.modelData.color, root.accent, root.foreground, Commons.Color.warning, Commons.Color.urgent, root.dark)
+                    }
+                    Text { Layout.fillWidth: true; text: mgrRow.modelData.name; textFormat: Text.PlainText; elide: Text.ElideRight; color: root.foreground; font.family: root.readingFontFamily; font.pixelSize: Style.font.caption }
+                    LibraryButton { subtle: true; implicitHeight: Style.space(22); iconText: "󰏫"; text: ""; foreground: root.foreground; accent: root.accent; font.family: root.readingFontFamily; font.pixelSize: Style.font.caption; onClicked: root.startEditLabel(mgrRow.modelData) }
+                    LibraryButton {
+                      subtle: root.deleteLabelArmed !== mgrRow.modelData.id
+                      implicitHeight: Style.space(22)
+                      text: root.deleteLabelArmed === mgrRow.modelData.id ? root.tr("btn.confirm_delete") : "×"
+                      foreground: Commons.Color.urgent; accent: Commons.Color.urgent
+                      font.family: root.readingFontFamily; font.pixelSize: Style.font.caption
+                      onClicked: root.deleteCatalogLabel(mgrRow.modelData.id)
+                    }
+                  }
+                  ColumnLayout {
+                    visible: root.editingLabelId === mgrRow.modelData.id
+                    Layout.fillWidth: true
+                    spacing: Style.space(5)
+                    TextField {
+                      id: editLabelField
+                      Layout.fillWidth: true
+                      text: root.editingLabelName
+                      placeholderText: root.tr("labels.rename_placeholder")
+                      placeholderTextColor: root.muted; color: root.foreground
+                      font.family: root.readingFontFamily; font.pixelSize: Style.font.caption; selectByMouse: true
+                      onTextEdited: root.editingLabelName = text
+                      onAccepted: root.saveEditLabel()
+                      background: OmarchyUi.BorderSurface { color: Style.controlFill(editLabelField.activeFocus, editLabelField.hovered, root.foreground, root.accent); radius: Style.cornerRadius; borderSpec: Border.controlSpec(editLabelField.activeFocus ? "focus" : "normal", root.foreground, root.accent) }
+                    }
+                    RowLayout {
+                      Layout.fillWidth: true; spacing: Style.space(4)
+                      Repeater {
+                        model: LibraryLogic.LABEL_COLOR_TOKENS
+                        Rectangle {
+                          required property string modelData
+                          width: Style.space(13); height: width; radius: width / 2
+                          color: LibraryLogic.labelColor(modelData, root.accent, root.foreground, Commons.Color.warning, Commons.Color.urgent, root.dark)
+                          border.width: root.editingLabelColor === modelData ? 2 : 0
+                          border.color: root.foreground
+                          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.editingLabelColor = parent.modelData }
+                        }
+                      }
+                      Item { Layout.fillWidth: true }
+                      LibraryButton { accentEmphasis: true; implicitHeight: Style.space(22); text: root.tr("btn.save"); foreground: root.foreground; accent: root.accent; font.family: root.readingFontFamily; font.pixelSize: Style.font.caption; onClicked: root.saveEditLabel() }
+                      LibraryButton { subtle: true; implicitHeight: Style.space(22); text: root.tr("btn.cancel"); foreground: root.foreground; accent: root.accent; font.family: root.readingFontFamily; font.pixelSize: Style.font.caption; onClicked: root.editingLabelId = "" }
+                    }
+                  }
+                }
+              }
+              Text {
+                visible: root.labelsFeedback !== ""
+                Layout.fillWidth: true
+                text: root.labelsFeedback
+                textFormat: Text.PlainText; wrapMode: Text.Wrap
+                color: root.muted; font.family: root.readingFontFamily; font.pixelSize: Style.font.caption
+              }
+            }
+          }
+        }
         Text { Layout.fillWidth: true; visible: root.historyError !== ""; text: root.historyError; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: Commons.Color.urgent; font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall }
         RowLayout {
           Layout.fillWidth: true
@@ -483,6 +825,41 @@ FloatingWindow {
                   }
                 }
                 Text { width: parent.width; text: historyRow.meeting ? LibraryLogic.historyMeta(historyRow.meeting, root.agents) : ""; textFormat: Text.PlainText; elide: Text.ElideRight; color: root.muted; font.family: root.readingFontFamily; font.pixelSize: Style.font.caption }
+                Row {
+                  id: rowLblRow
+                  readonly property var resolvedLabels: historyRow.meeting && historyRow.meeting.labels ? LibraryLogic.meetingLabelObjects(historyRow.meeting.labels, root.labels) : []
+                  visible: resolvedLabels.length > 0
+                  spacing: Style.space(4)
+                  Repeater {
+                    model: rowLblRow.resolvedLabels.slice(0, 3)
+                    delegate: OmarchyUi.BorderSurface {
+                      id: rowLblChip
+                      required property var modelData
+                      readonly property color tone: LibraryLogic.labelColor(modelData.color, root.accent, root.foreground, Commons.Color.warning, Commons.Color.urgent, root.dark)
+                      implicitWidth: rowLblContent.implicitWidth + Style.space(10)
+                      implicitHeight: Style.space(17)
+                      radius: Style.cornerRadius
+                      color: Qt.rgba(tone.r, tone.g, tone.b, root.dark ? 0.22 : 0.13)
+                      borderSpec: Border.flat(Qt.rgba(tone.r, tone.g, tone.b, 0.42), Style.normalBorderWidth)
+                      Row {
+                        id: rowLblContent
+                        anchors.centerIn: parent
+                        spacing: Style.space(4)
+                        Rectangle { width: Style.space(5); height: width; radius: width / 2; color: rowLblChip.tone; anchors.verticalCenter: parent.verticalCenter }
+                        Text { text: rowLblChip.modelData.name; textFormat: Text.PlainText; color: root.foreground; font.family: root.readingFontFamily; font.pixelSize: Math.max(10, Style.font.caption - 1); anchors.verticalCenter: parent.verticalCenter }
+                      }
+                    }
+                  }
+                  Text {
+                    visible: rowLblRow.resolvedLabels.length > 3
+                    text: "+" + (rowLblRow.resolvedLabels.length - 3)
+                    textFormat: Text.PlainText
+                    color: root.muted
+                    font.family: root.readingFontFamily
+                    font.pixelSize: Math.max(10, Style.font.caption - 1)
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                }
               }
               MouseArea { id: rowMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { historyList.currentIndex = historyRow.index; historyList.forceActiveFocus(); root.selectMeeting(historyRow.meeting.slug) } }
             }
@@ -499,20 +876,98 @@ FloatingWindow {
       spacing: Style.space(14)
       RowLayout {
         Layout.fillWidth: true
-        Text { Layout.fillWidth: true; text: root.current ? LibraryLogic.date(root.current.when) + (root.current.duration_seconds > 0 ? " · " + LibraryLogic.duration(root.current.duration_seconds) : "") : "BIBLIOTECA LOCAL"; textFormat: Text.PlainText; color: root.muted; font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall; font.letterSpacing: root.current ? 0 : 0.8 }
+        spacing: Style.space(8)
+        Text {
+          Layout.fillWidth: true
+          text: root.viewMode === "settings"
+            ? root.tr("settings.title").toUpperCase()
+            : root.current
+              ? LibraryLogic.date(root.current.when) + (root.current.duration_seconds > 0 ? " · " + LibraryLogic.duration(root.current.duration_seconds) : "")
+              : "BIBLIOTECA LOCAL"
+          textFormat: Text.PlainText
+          color: root.muted
+          font.family: root.readingFontFamily
+          font.pixelSize: Style.font.bodySmall
+          font.letterSpacing: root.viewMode === "settings" || !root.current ? 0.8 : 0
+        }
+        LibraryButton {
+          objectName: "librarySettingsButton"
+          subtle: root.viewMode !== "settings"
+          selected: root.viewMode === "settings"
+          iconText: root.viewMode === "settings" ? "󰁍" : "󰒓"
+          text: root.viewMode === "settings" ? root.tr("btn.back_to_meetings") : root.tr("btn.settings")
+          foreground: root.foreground; accent: root.accent
+          font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall
+          onClicked: {
+            if (root.viewMode === "settings") root.viewMode = "meetings"
+            else root.showSettings("models")
+          }
+        }
         LibraryButton { subtle: true; iconText: "󰅖"; text: "Fechar"; foreground: root.foreground; accent: root.accent; font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall; onClicked: root.visible = false }
       }
+      // Banner sutil e não-bloqueante de primeiro uso quando nenhum modelo está configurado
+      OmarchyUi.BorderSurface {
+        objectName: "librarySetupBanner"
+        visible: root.viewMode === "meetings" && root.setupInfo && root.setupInfo.needs_setup === true
+        Layout.fillWidth: true
+        implicitHeight: setupBannerRow.implicitHeight + Style.space(18)
+        radius: Style.cornerRadius
+        color: Style.hoverFillFor(root.foreground, root.accent)
+        borderSpec: Border.flat(Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.40), Style.normalBorderWidth)
+        RowLayout {
+          id: setupBannerRow
+          anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+          anchors.margins: Style.space(10)
+          spacing: Style.space(10)
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(2)
+            Text { text: root.tr("setup.banner_title"); textFormat: Text.PlainText; color: root.accent; font.family: root.readingFontFamily; font.pixelSize: Style.font.caption; font.bold: true; font.letterSpacing: 0.8 }
+            Text { Layout.fillWidth: true; text: root.tr("setup.banner_body"); textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.foreground; font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall }
+          }
+          LibraryButton {
+            objectName: "librarySetupConfigureBtn"
+            accentEmphasis: true
+            iconText: "󰒓"
+            text: root.tr("btn.configure_models")
+            foreground: root.foreground; accent: root.accent
+            font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall
+            onClicked: root.showSettings("models")
+          }
+        }
+      }
+      // Tela de Configurações (Modelos + Controle de Acesso por Label)
+      LibrarySettings {
+        id: settingsView
+        objectName: "librarySettingsView"
+        visible: root.viewMode === "settings"
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        cliCommand: root.cliCommand
+        labels: root.labels
+        meetings: root.meetings
+        lang: root.lang
+        activeSection: root.settingsSection
+        foreground: root.foreground
+        background: root.background
+        accent: root.accent
+        fontFamily: root.readingFontFamily
+        onActiveSectionChanged: root.settingsSection = activeSection
+        onSettingsSaved: function(setup) { if (setup) root.setupInfo = setup }
+        onCopyRequested: function(text) { root.copyText(text) }
+      }
       Text {
+        visible: root.viewMode === "meetings"
         Layout.fillWidth: true
         text: root.current ? root.current.title : root.detailLoading ? "Abrindo reunião…" : "Tudo o que foi conversado,\nno mesmo lugar."
         textFormat: Text.PlainText; wrapMode: Text.Wrap
         color: root.foreground; font.family: root.readingFontFamily; font.pixelSize: root.width < 940 ? Style.font.heading : Style.font.display; font.weight: Font.DemiBold
       }
-      Text { objectName: "libraryContentStatus"; Layout.fillWidth: true; visible: !!root.current && !!root.current.content_status && (root.current.content_status !== "current" || root.current.cleanup_status === "pending"); text: root.current ? root.current.status_label : ""; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: Commons.Color.warning; font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall }
-      Text { Layout.fillWidth: true; visible: root.detailError !== ""; text: root.detailError; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: Commons.Color.urgent; font.family: root.readingFontFamily; font.pixelSize: Style.font.subtitle }
-      // Bloco compacto de metadados da reunião (agenda + agentes).
+      Text { objectName: "libraryContentStatus"; Layout.fillWidth: true; visible: root.viewMode === "meetings" && !!root.current && !!root.current.content_status && (root.current.content_status !== "current" || root.current.cleanup_status === "pending"); text: root.current ? root.current.status_label : ""; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: Commons.Color.warning; font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall }
+      Text { Layout.fillWidth: true; visible: root.viewMode === "meetings" && root.detailError !== ""; text: root.detailError; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: Commons.Color.urgent; font.family: root.readingFontFamily; font.pixelSize: Style.font.subtitle }
+      // Bloco compacto de metadados da reunião (agenda + labels + agentes).
       ColumnLayout {
-        visible: root.current !== null
+        visible: root.viewMode === "meetings" && root.current !== null
         Layout.fillWidth: true
         spacing: Style.space(6)
         // Evento da agenda desta gravação. "Vincular" corrige a reunião gravada na
@@ -553,6 +1008,18 @@ FloatingWindow {
             }
           }
         }
+        LibraryLabels {
+          objectName: "libraryLabels"
+          Layout.fillWidth: true
+          catalog: root.labels
+          meetingLabels: root.current && Array.isArray(root.current.labels) ? root.current.labels : []
+          meetingSlug: root.current ? root.selectedSlug : ""
+          cliCommand: root.cliCommand
+          lang: root.lang
+          foreground: root.foreground; background: root.background; accent: root.accent; fontFamily: root.readingFontFamily
+          onLabelsUpdated: function(slug) { if (slug === root.selectedSlug) root.startDetail(); root.refreshHistory() }
+          onCatalogUpdated: root.refreshLabels()
+        }
         LibraryShare {
           objectName: "libraryShare"
           Layout.fillWidth: true
@@ -564,10 +1031,10 @@ FloatingWindow {
           onChanged: root.refreshAgents()
         }
       }
-      Text { objectName: "libraryLinkFeedback"; Layout.fillWidth: true; visible: !!root.linkFeedback; text: root.linkFeedback; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.foreground; font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall }
-      Text { Layout.fillWidth: true; visible: root.current && root.current.warnings.length > 0; text: root.current ? root.current.warnings.join("\n") : ""; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.muted; font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall }
+      Text { objectName: "libraryLinkFeedback"; Layout.fillWidth: true; visible: root.viewMode === "meetings" && !!root.linkFeedback; text: root.linkFeedback; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.foreground; font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall }
+      Text { Layout.fillWidth: true; visible: root.viewMode === "meetings" && root.current && root.current.warnings.length > 0; text: root.current ? root.current.warnings.join("\n") : ""; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.muted; font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall }
       ColumnLayout {
-        visible: root.current !== null
+        visible: root.viewMode === "meetings" && root.current !== null
         Layout.fillWidth: true
         spacing: Style.space(6)
         RowLayout {
@@ -613,7 +1080,7 @@ FloatingWindow {
       }
       StackLayout {
         id: tabs
-        visible: root.current !== null
+        visible: root.viewMode === "meetings" && root.current !== null
         Layout.fillWidth: true
         Layout.fillHeight: true
         currentIndex: root.currentTab
@@ -828,7 +1295,7 @@ FloatingWindow {
       }
       OmarchyUi.BorderSurface {
         objectName: "libraryMiniPlayer"
-        visible: root.current !== null && root.audioIndex >= 0 && root.currentTab !== 2
+        visible: root.viewMode === "meetings" && root.current !== null && root.audioIndex >= 0 && root.currentTab !== 2
         Layout.fillWidth: true
         implicitHeight: miniPlayerRow.implicitHeight + Style.space(12)
         radius: Style.cornerRadius
@@ -843,9 +1310,9 @@ FloatingWindow {
           LibraryButton { subtle: true; text: "Abrir áudio"; foreground: root.foreground; accent: root.accent; font.family: root.readingFontFamily; font.pixelSize: Style.font.bodySmall; onClicked: root.currentTab = 2 }
         }
       }
-      Item { Layout.fillHeight: true; visible: root.current === null }
-      Text { visible: root.current === null && !root.detailLoading; Layout.fillWidth: true; text: "Escolha uma reunião no histórico para ler as notas, consultar a transcrição ou ouvir o áudio."; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.muted; font.family: root.readingFontFamily; font.pixelSize: Style.font.subtitle }
-      Item { Layout.fillHeight: true; visible: root.current === null }
+      Item { Layout.fillHeight: true; visible: root.viewMode === "meetings" && root.current === null }
+      Text { visible: root.viewMode === "meetings" && root.current === null && !root.detailLoading; Layout.fillWidth: true; text: "Escolha uma reunião no histórico para ler as notas, consultar a transcrição ou ouvir o áudio."; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.muted; font.family: root.readingFontFamily; font.pixelSize: Style.font.subtitle }
+      Item { Layout.fillHeight: true; visible: root.viewMode === "meetings" && root.current === null }
     }
   }
 }

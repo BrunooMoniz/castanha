@@ -84,7 +84,9 @@ Panel {
   readonly property var timedUpcoming: upcoming.filter(function(m) { return !m.all_day })
   readonly property var dayUpcoming: upcoming.filter(function(m) { return !!m.all_day })
   readonly property color waiting: Qt.hsla(0.10, 0.72, darkPanel ? 0.72 : 0.33, 1)
+  property var setupInfo: ({transcription_ready: true, llm_ready: true, needs_setup: false, config_exists: true})
   function openLibrary(slug) { root.close(); library.showMeeting(String(slug || "")) }
+  function openSettings(section) { root.close(); library.showSettings(String(section || "models")) }
   LibraryWindow { id: library }
 
 
@@ -429,6 +431,24 @@ Panel {
     }
   }
 
+  Process {
+    id: setupProcess
+    objectName: "castanhaSetupProcess"
+    running: false
+    command: ["castanha", "status", "--json"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var data = JSON.parse(text)
+          if (data && data.setup) root.setupInfo = data.setup
+        } catch (e) {}
+      }
+    }
+  }
+
+  function refreshSetup() { if (!setupProcess.running) setupProcess.running = true }
+
   function refreshNotes() { if (!notesProcess.running) notesProcess.running = true }
 
   Timer {
@@ -558,6 +578,7 @@ Panel {
   onOpenedChanged: if (opened) {
     stateFile.reload()
     refreshNotes()
+    refreshSetup()
   } else {
     root.closeContext()
     root.editingCurrent = false
@@ -762,6 +783,49 @@ Panel {
           }
         }
 
+        // ---------- Banner não-bloqueante de primeiro uso (comunidade) ----------
+        BorderSurface {
+          objectName: "panelSetupBanner"
+          width: parent.width
+          visible: !root.isBusy && !root.isProcessing && root.setupInfo && root.setupInfo.needs_setup === true
+          implicitHeight: visible ? setupBannerCol.implicitHeight + Style.space(16) : 0
+          radius: Style.cornerRadius
+          color: Style.hoverFillFor(root.foreground, Commons.Color.accent)
+          borderSpec: Border.flat(root.alpha(Commons.Color.accent, 0.42), Style.normalBorderWidth)
+
+          Column {
+            id: setupBannerCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(10)
+            spacing: Style.space(6)
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: I18N.t("setup.banner_body", root.lang)
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
+            Button {
+              objectName: "panelSetupButton"
+              text: I18N.t("btn.configure_models", root.lang)
+              iconText: "󰒓"
+              foreground: root.foreground
+              accent: Commons.Color.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              bordered: true
+              onClicked: root.openSettings("models")
+            }
+          }
+        }
+
         ChannelMeters {
           id: liveMeters
           width: parent.width
@@ -906,14 +970,31 @@ Panel {
         anchors.bottom: parent.bottom
         spacing: Style.space(8)
         PanelSeparator { width: parent.width; foreground: root.foreground }
-        Button {
+        Row {
           width: parent.width
-          text: "Abrir Castanha · histórico completo"
-          iconText: "󰈙"
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          bordered: true
-          onClicked: root.openLibrary("")
+          spacing: Style.spacing.controlGap
+          Button {
+            width: parent.width - settingsFooterBtn.width - parent.spacing
+            text: "Abrir Castanha · histórico completo"
+            iconText: "󰈙"
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            bordered: true
+            anchors.verticalCenter: parent.verticalCenter
+            onClicked: root.openLibrary("")
+          }
+          PanelActionButton {
+            id: settingsFooterBtn
+            objectName: "panelSettingsButton"
+            iconText: "󰒓"
+            tooltipText: I18N.t("btn.settings", root.lang)
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            bordered: true
+            size: Style.spacing.controlHeight
+            anchors.verticalCenter: parent.verticalCenter
+            onClicked: root.openSettings("models")
+          }
         }
       }
       Flickable {
