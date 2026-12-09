@@ -115,7 +115,10 @@ TestCase {
     var keys = [
       "btn.settings", "btn.configure_models", "setup.banner_body",
       "settings.transcription", "settings.llm", "settings.key_saved_placeholder",
-      "labels.manage", "labels.all", "access.title", "access.mode_allow", "access.mode_all_except"
+      "settings.key_will_clear",
+      "labels.manage", "labels.all", "labels.created",
+      "access.title", "access.mode_allow", "access.mode_all_except",
+      "access.saved_ok", "access.deleted_ok"
     ]
     for (var i = 0; i < keys.length; i++) {
       var pt = I18N.t(keys[i], "pt")

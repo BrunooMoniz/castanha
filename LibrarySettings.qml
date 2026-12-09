@@ -107,6 +107,19 @@ ColumnLayout {
 
   function tr(key) { return I18N.t(key, lang) }
 
+  function clearUnsavedSecrets() {
+    tOpenaiKey = ""; tClearOpenaiKey = false
+    tGroqKey = ""; tClearGroqKey = false
+    tDeepgramKey = ""; tClearDeepgramKey = false
+    tVpsToken = ""; tClearVpsToken = false
+    lOpenaiKey = ""; lClearOpenaiKey = false
+    lAnthropicKey = ""; lClearAnthropicKey = false
+    lGroqKey = ""; lClearGroqKey = false
+    zToken = ""; zClearToken = false
+    if (!saveProcess.running) saveProcess.pendingStdin = ""
+    if (!testProcess.running) testProcess.pendingStdin = ""
+  }
+
   function load() {
     if (!getProcess.running) {
       loadError = ""
@@ -321,7 +334,9 @@ ColumnLayout {
     stdinEnabled: true
     stdout: StdioCollector {}
     onStarted: { write(pendingStdin); pendingStdin = ""; stdinEnabled = false }
+    onRunningChanged: if (!running) pendingStdin = ""
     onExited: function(code) {
+      pendingStdin = ""
       var section = targetSection
       try {
         var res = JSON.parse(stdout.text)
@@ -348,7 +363,9 @@ ColumnLayout {
     stdinEnabled: true
     stdout: StdioCollector {}
     onStarted: { write(pendingStdin); pendingStdin = ""; stdinEnabled = false }
+    onRunningChanged: if (!running) pendingStdin = ""
     onExited: function(code) {
+      pendingStdin = ""
       var section = targetSection
       var ok = false
       var msg = root.tr("settings.test_error")
@@ -609,6 +626,7 @@ ColumnLayout {
                     spacing: Style.space(6)
                     Text { text: root.tr("settings.api_key"); textFormat: Text.PlainText; color: root.muted; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
                     Text { visible: root.tHasGroqKey && !root.tClearGroqKey; text: "· " + root.tr("settings.key_saved_badge"); textFormat: Text.PlainText; color: root.okColor; font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.weight: Font.DemiBold }
+                    Text { objectName: "tGroqKeyWillClear"; visible: root.tClearGroqKey; text: "· " + root.tr("settings.key_will_clear"); textFormat: Text.PlainText; color: root.dangerColor; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
                   }
                   TextField {
                     id: tGroqKeyField; Layout.fillWidth: true; text: root.tGroqKey; echoMode: TextInput.Password
@@ -648,6 +666,7 @@ ColumnLayout {
                     spacing: Style.space(6)
                     Text { text: root.tr("settings.api_key"); textFormat: Text.PlainText; color: root.muted; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
                     Text { visible: root.tHasDeepgramKey && !root.tClearDeepgramKey; text: "· " + root.tr("settings.key_saved_badge"); textFormat: Text.PlainText; color: root.okColor; font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.weight: Font.DemiBold }
+                    Text { objectName: "tDeepgramKeyWillClear"; visible: root.tClearDeepgramKey; text: "· " + root.tr("settings.key_will_clear"); textFormat: Text.PlainText; color: root.dangerColor; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
                   }
                   TextField {
                     id: tDeepgramKeyField; Layout.fillWidth: true; text: root.tDeepgramKey; echoMode: TextInput.Password
@@ -946,6 +965,7 @@ ColumnLayout {
                     spacing: Style.space(6)
                     Text { text: root.tr("settings.api_key"); textFormat: Text.PlainText; color: root.muted; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
                     Text { visible: root.lHasAnthropicKey && !root.lClearAnthropicKey; text: "· " + root.tr("settings.key_saved_badge"); textFormat: Text.PlainText; color: root.okColor; font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.weight: Font.DemiBold }
+                    Text { objectName: "lAnthropicKeyWillClear"; visible: root.lClearAnthropicKey; text: "· " + root.tr("settings.key_will_clear"); textFormat: Text.PlainText; color: root.dangerColor; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
                   }
                   TextField {
                     id: lAnthKeyField; Layout.fillWidth: true; text: root.lAnthropicKey; echoMode: TextInput.Password
@@ -986,6 +1006,7 @@ ColumnLayout {
                     spacing: Style.space(6)
                     Text { text: root.tr("settings.api_key"); textFormat: Text.PlainText; color: root.muted; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
                     Text { visible: root.lHasGroqKey && !root.lClearGroqKey; text: "· " + root.tr("settings.key_saved_badge"); textFormat: Text.PlainText; color: root.okColor; font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.weight: Font.DemiBold }
+                    Text { objectName: "lGroqKeyWillClear"; visible: root.lClearGroqKey; text: "· " + root.tr("settings.key_will_clear"); textFormat: Text.PlainText; color: root.dangerColor; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
                   }
                   TextField {
                     id: lGroqKeyField; Layout.fillWidth: true; text: root.lGroqKey; echoMode: TextInput.Password
@@ -1149,6 +1170,7 @@ ColumnLayout {
                       spacing: Style.space(6)
                       Text { text: root.tr("settings.token"); textFormat: Text.PlainText; color: root.muted; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
                       Text { visible: root.zHasToken && !root.zClearToken; text: "· " + root.tr("settings.key_saved_badge"); textFormat: Text.PlainText; color: root.okColor; font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.weight: Font.DemiBold }
+                      Text { objectName: "zTokenWillClear"; visible: root.zClearToken; text: "· " + root.tr("settings.key_will_clear"); textFormat: Text.PlainText; color: root.dangerColor; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
                     }
                     TextField {
                       id: zTokenField; Layout.fillWidth: true; text: root.zToken; echoMode: TextInput.Password
@@ -1181,7 +1203,7 @@ ColumnLayout {
                   objectName: "zinomSaveButton"
                   iconText: "󰆓"
                   text: saveProcess.running && saveProcess.targetSection === "zinom" ? root.tr("btn.saving") : root.tr("btn.save")
-                  enabled: !root.savingAny
+                  enabled: !root.savingAny && !root.testingAny
                   foreground: root.foreground; accent: root.accent
                   font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall
                   onClicked: root.saveSection("zinom")

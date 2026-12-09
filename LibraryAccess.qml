@@ -89,15 +89,21 @@ ColumnLayout {
     for (var i = 0; i < profiles.length; i++) if (profiles[i].id === id) return profiles[i]
     return null
   }
-  function loadProfiles() {
-    if (listProcess.running) return
+  function loadProfiles(keepFeedback) {
+    if (listProcess.running) {
+      listProcess.pendingReload = true
+      if (keepFeedback) listProcess.preserveFeedback = true
+      return
+    }
+    listProcess.pendingReload = false
+    listProcess.preserveFeedback = Boolean(keepFeedback)
     listProcess.command = cliCommand.concat(["access", "list", "--json"])
     listProcess.running = true
   }
-  function selectProfile(profile) {
+  function selectProfile(profile, keepFeedback) {
     creatingNew = false
     deleteArmed = false
-    feedback = ""
+    if (!keepFeedback) feedback = ""
     if (!profile) {
       selectedProfileId = ""
       draftId = ""
@@ -159,7 +165,12 @@ ColumnLayout {
     }
   }
   function runCheck(profileId) {
-    if (!profileId || checkProcess.running) return
+    if (!profileId) return
+    if (checkProcess.running) {
+      checkProcess.pendingCheck = true
+      return
+    }
+    checkProcess.pendingCheck = false
     checkProcess.requestedId = profileId
     checkProcess.command = cliCommand.concat(["access", "check", "--json", "--", profileId])
     checkProcess.running = true
@@ -201,22 +212,29 @@ ColumnLayout {
   Process {
     id: listProcess
     objectName: "libraryAccessListProcess"
+    property bool preserveFeedback: false
+    property bool pendingReload: false
     stdout: StdioCollector {}
     onExited: function(code) {
+      var keepFeedback = preserveFeedback
+      var reloadQueued = pendingReload
+      preserveFeedback = false
+      pendingReload = false
       try {
         var res = JSON.parse(stdout.text)
         if (code !== 0 || res.status !== "ok" || !Array.isArray(res.profiles)) throw new Error("failed")
         root.profiles = res.profiles
         if (!root.creatingNew) {
           var existing = root.findProfile(root.selectedProfileId)
-          if (existing) root.selectProfile(existing)
-          else if (res.profiles.length > 0) root.selectProfile(res.profiles[0])
-          else root.selectProfile(null)
+          if (existing) root.selectProfile(existing, keepFeedback)
+          else if (res.profiles.length > 0) root.selectProfile(res.profiles[0], keepFeedback)
+          else root.selectProfile(null, keepFeedback)
         }
       } catch (e) {
         root.feedbackOk = false
         root.feedback = root.tr("access.error")
       }
+      if (reloadQueued) Qt.callLater(function() { root.loadProfiles(keepFeedback) })
     }
   }
 
@@ -227,7 +245,9 @@ ColumnLayout {
     stdinEnabled: true
     stdout: StdioCollector {}
     onStarted: { write(pendingStdin); pendingStdin = ""; stdinEnabled = false }
+    onRunningChanged: if (!running) pendingStdin = ""
     onExited: function(code) {
+      pendingStdin = ""
       try {
         var res = JSON.parse(stdout.text)
         if (code !== 0 || res.status !== "ok" || !res.profile) throw new Error(res.message || root.tr("access.error"))
@@ -236,7 +256,7 @@ ColumnLayout {
         root.draftId = res.profile.id
         root.feedbackOk = true
         root.feedback = root.tr("access.saved_ok")
-        root.loadProfiles()
+        root.loadProfiles(true)
         root.profilesUpdated()
       } catch (e) {
         root.feedbackOk = false
@@ -257,7 +277,7 @@ ColumnLayout {
         root.liveCheck = null
         root.feedbackOk = true
         root.feedback = root.tr("access.deleted_ok")
-        root.loadProfiles()
+        root.loadProfiles(true)
         root.profilesUpdated()
       } catch (e) {
         root.feedbackOk = false
@@ -270,7 +290,14 @@ ColumnLayout {
     id: checkProcess
     objectName: "libraryAccessCheckProcess"
     property string requestedId: ""
+    property bool pendingCheck: false
     stdout: StdioCollector {}
+    onRunningChanged: {
+      if (!running && pendingCheck) {
+        pendingCheck = false
+        if (root.selectedProfileId && !root.creatingNew) root.runCheck(root.selectedProfileId)
+      }
+    }
     onExited: function(code) {
       try {
         var res = JSON.parse(stdout.text)
@@ -278,6 +305,12 @@ ColumnLayout {
           root.liveCheck = res
         }
       } catch (e) {}
+      if (pendingCheck) {
+        pendingCheck = false
+        Qt.callLater(function() {
+          if (root.selectedProfileId && !root.creatingNew) root.runCheck(root.selectedProfileId)
+        })
+      }
     }
   }
 
@@ -382,6 +415,17 @@ ColumnLayout {
         textFormat: Text.PlainText
         wrapMode: Text.Wrap
         color: root.muted
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
+      Text {
+        objectName: "accessEmptyFeedback"
+        Layout.fillWidth: true
+        visible: root.feedback !== ""
+        text: root.feedback
+        textFormat: Text.PlainText
+        wrapMode: Text.Wrap
+        color: root.feedbackOk ? root.okColor : root.dangerColor
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
       }

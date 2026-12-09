@@ -366,6 +366,9 @@ class TestCommunityUi(unittest.TestCase):
         } else if (harness.stage === 5) {
           var acc2 = harness.find(lib, 'libraryAccessView')
           if (!acc2.busy && acc2.profiles.length === 2 && acc2.selectedProfileId === 'general-assistant') {
+            var fbSave = harness.find(acc2, 'accessFeedback')
+            harness.require(acc2.feedback === acc2.tr('access.saved_ok') && acc2.feedbackOk === true, 'save feedback lost after reload: ' + acc2.feedback)
+            harness.require(fbSave.visible === true, 'save feedback text hidden')
             acc2.deleteCurrent()
             harness.require(acc2.deleteArmed === true, 'access delete did not arm')
             acc2.deleteCurrent()
@@ -374,6 +377,121 @@ class TestCommunityUi(unittest.TestCase):
         } else if (harness.stage === 6) {
           var acc3 = harness.find(lib, 'libraryAccessView')
           if (!acc3.busy && acc3.profiles.length === 1) {
+            var fbDel = harness.find(acc3, 'accessFeedback')
+            harness.require(acc3.feedback === acc3.tr('access.deleted_ok') && acc3.feedbackOk === true, 'delete feedback lost after reload: ' + acc3.feedback)
+            harness.require(fbDel.visible === true, 'delete feedback text hidden')
+            harness.finish()
+          }
+        }
+'''
+        self._run_qml(comp, steps, seed=True)
+
+    def test_inline_quick_label_creation_applies_label_to_meeting(self):
+        comp = '''
+  LibraryWindow {
+    id: lib
+    visible: true
+    cliCommand: __CLI__
+    Component.onCompleted: {
+      refreshHistory()
+      refreshLabels()
+    }
+  }
+'''
+        steps = r'''
+        if (harness.stage === 0 && lib.meetings.length === 3 && lib.labels.length === 3) {
+          lib.selectMeeting('2026-12-08_1000_product-sync')
+          harness.stage = 1
+        } else if (harness.stage === 1 && lib.current && lib.current.slug === '2026-12-08_1000_product-sync') {
+          var lblBar = harness.find(lib, 'libraryLabels')
+          lblBar.expanded = true
+          lblBar.quickName = 'Prioridade'
+          lblBar.quickColor = 'amber'
+          lblBar.createQuickLabel()
+          harness.stage = 2
+        } else if (harness.stage === 2) {
+          var lblBar2 = harness.find(lib, 'libraryLabels')
+          var inCatalog = lib.labels.some(function(item) { return item.id === 'prioridade' })
+          var inMeeting = lib.current && Array.isArray(lib.current.labels) && lib.current.labels.indexOf('prioridade') >= 0
+          var inChips = lblBar2.appliedObjects.some(function(item) { return item.id === 'prioridade' })
+          if (inCatalog && inMeeting && inChips) {
+            harness.finish()
+          }
+        }
+'''
+        self._run_qml(comp, steps, seed=True)
+
+    def test_rapid_access_profile_switch_rechecks_and_unsaved_secrets_clear_on_exit(self):
+        comp = '''
+  LibraryWindow {
+    id: lib
+    visible: true
+    cliCommand: __CLI__
+    Component.onCompleted: {
+      refreshHistory()
+      refreshLabels()
+      showSettings('access')
+    }
+  }
+'''
+        steps = r'''
+        if (harness.stage === 0) {
+          var acc = harness.find(lib, 'libraryAccessView')
+          if (!acc.busy && acc.profiles.length === 1 && acc.liveCheck && acc.liveCheck.profile.id === 'product-bot') {
+            // Cria segundo perfil para testar troca rápida durante checkProcess ativo
+            acc.startNewProfile()
+            acc.draftName = 'Ops Only'
+            acc.draftMode = 'allow'
+            acc.toggleAllowed('ops')
+            acc.saveCurrent()
+            harness.stage = 1
+          }
+        } else if (harness.stage === 1) {
+          var acc2 = harness.find(lib, 'libraryAccessView')
+          if (!acc2.busy && acc2.profiles.length === 2 && acc2.liveCheck && acc2.liveCheck.profile.id === 'ops-only') {
+            var p1 = acc2.findProfile('product-bot')
+            var p2 = acc2.findProfile('ops-only')
+            harness.require(p1 !== null && p2 !== null, 'profiles missing')
+            // Troca rápida: inicia check em ops-only e imediatamente troca para product-bot
+            acc2.selectProfile(p2)
+            acc2.selectProfile(p1)
+            var chk = harness.find(acc2, 'libraryAccessCheckProcess')
+            harness.require(chk.running === true, 'expected first checkProcess to still be running')
+            harness.require(chk.pendingCheck === true, 'rapid profile switch did not queue pendingCheck')
+            harness.stage = 2
+          }
+        } else if (harness.stage === 2) {
+          var acc3 = harness.find(lib, 'libraryAccessView')
+          var chk2 = harness.find(acc3, 'libraryAccessCheckProcess')
+          if (!chk2.running && !chk2.pendingCheck && acc3.liveCheck && acc3.liveCheck.profile.id === 'product-bot') {
+            // Agora valida avisos key_will_clear (P2#4) e limpeza de segredos não salvos ao sair/fechar (P2#2)
+            lib.showSettings('models')
+            var cfg = harness.find(lib, 'librarySettingsView')
+            cfg.tProvider = 'groq'; cfg.tHasGroqKey = true; cfg.tClearGroqKey = true
+            harness.require(harness.find(cfg, 'tGroqKeyWillClear').visible === true, 'tGroqKeyWillClear hidden')
+            cfg.tProvider = 'deepgram'; cfg.tHasDeepgramKey = true; cfg.tClearDeepgramKey = true
+            harness.require(harness.find(cfg, 'tDeepgramKeyWillClear').visible === true, 'tDeepgramKeyWillClear hidden')
+            cfg.lProvider = 'anthropic'; cfg.lHasAnthropicKey = true; cfg.lClearAnthropicKey = true
+            harness.require(harness.find(cfg, 'lAnthropicKeyWillClear').visible === true, 'lAnthropicKeyWillClear hidden')
+            cfg.lProvider = 'groq'; cfg.lHasGroqKey = true; cfg.lClearGroqKey = true
+            harness.require(harness.find(cfg, 'lGroqKeyWillClear').visible === true, 'lGroqKeyWillClear hidden')
+            cfg.integrationsExpanded = true; cfg.zEnabled = true; cfg.zHasToken = true; cfg.zClearToken = true
+            harness.require(harness.find(cfg, 'zTokenWillClear').visible === true, 'zTokenWillClear hidden')
+
+            cfg.tOpenaiKey = 'sk-unsaved-a'
+            cfg.tGroqKey = 'sk-unsaved-b'
+            cfg.lAnthropicKey = 'sk-unsaved-c'
+            cfg.zToken = 'tok-unsaved-d'
+            // Sair de Settings deve limpar segredos não salvos da memória
+            lib.viewMode = 'meetings'
+            harness.require(cfg.tOpenaiKey === '' && cfg.tGroqKey === '' && cfg.lAnthropicKey === '' && cfg.zToken === '', 'unsaved secrets remained after leaving settings')
+            harness.require(!cfg.tClearGroqKey && !cfg.tClearDeepgramKey && !cfg.lClearAnthropicKey && !cfg.lClearGroqKey && !cfg.zClearToken, 'clear flags remained after leaving settings')
+
+            // Reabrir Settings, digitar segredo e fechar janela também limpa memória
+            lib.showSettings('models')
+            cfg.lOpenaiKey = 'sk-unsaved-close'
+            lib.visible = false
+            harness.require(cfg.lOpenaiKey === '', 'unsaved secret remained after closing LibraryWindow')
             harness.finish()
           }
         }

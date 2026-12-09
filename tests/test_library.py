@@ -272,7 +272,7 @@ class TestLibrary(unittest.TestCase):
         config = self.root / 'race-shell'; config.mkdir()
         for name in ('Commons', 'Ui'):
             (config / name).symlink_to(SHELL / name, target_is_directory=True)
-        for source in list(ROOT.glob('Library*')) + [ROOT / 'MeetingNotes.qml', ROOT / 'RecordingActions.qml']:
+        for source in list(ROOT.glob('Library*')) + [ROOT / 'i18n.js', ROOT / 'MeetingNotes.qml', ROOT / 'RecordingActions.qml']:
             (config / source.name).symlink_to(source)
         fake = self.root / 'delayed.py'
         fake.write_text("import json,pathlib,time,sys\nif sys.argv[2]!='library': print(json.dumps({'status':'ok','slug':'race','text':'','revision':0})); raise SystemExit(0)\nif len(sys.argv)==4: print(json.dumps({'status':'ok','meetings':[]})); raise SystemExit(0)\np=pathlib.Path(sys.argv[1]); n=int(p.read_text()) if p.exists() else 0; p.write_text(str(n+1))\ntime.sleep(.4)\nprint(json.dumps({'status':'ok','meeting':{'slug':'race','title':'Fixture','recording_revision':n,'summary':'STALE' if n==0 else '', 'transcript':'', 'decisions':[], 'action_items':[], 'recordings':[], 'segments':[], 'warnings':[], 'status_label':'Sem gravações válidas', 'content_status':'current' if n==0 else 'empty'}}))\n")
@@ -308,7 +308,7 @@ ShellRoot {
         config = self.root/'shell'; config.mkdir()
         for name in ('Commons', 'Ui'):
             (config/name).symlink_to(SHELL/name, target_is_directory=True)
-        for file in list(ROOT.glob('Library*')) + [ROOT/'MeetingNotes.qml', ROOT/'RecordingActions.qml']:
+        for file in list(ROOT.glob('Library*')) + [ROOT/'i18n.js', ROOT/'MeetingNotes.qml', ROOT/'RecordingActions.qml']:
             (config/file.name).symlink_to(file)
         copy_path = self.root/'copied.txt'
         shell = '''import QtQuick

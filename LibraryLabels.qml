@@ -43,8 +43,8 @@ ColumnLayout {
   function hasLabel(id) {
     return Array.isArray(meetingLabels) && meetingLabels.indexOf(id) >= 0
   }
-  function toggleLabel(id) {
-    if (!meetingSlug || !id || busy) return
+  function toggleLabel(id, ignoreCreateBusy) {
+    if (!meetingSlug || !id || toggleProcess.running || (!ignoreCreateBusy && createProcess.running)) return
     var verb = hasLabel(id) ? "remove" : "add"
     feedback = ""
     toggleProcess.requestedSlug = meetingSlug
@@ -93,7 +93,7 @@ ColumnLayout {
         root.feedback = root.tr("labels.created")
         root.catalogUpdated()
         if (requestedSlug && requestedSlug === root.meetingSlug) {
-          root.toggleLabel(res.label.id)
+          root.toggleLabel(res.label.id, true)
         }
       } catch (e) {
         root.feedbackOk = false

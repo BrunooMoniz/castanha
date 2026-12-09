@@ -263,7 +263,8 @@ FloatingWindow {
     clipboard.running = true
   }
   onClosed: root.visible = false
-  onVisibleChanged: if (!visible) { player.stop(); playWhenReady = false; if (notesEditor) notesEditor.flush() }
+  onViewModeChanged: if (viewMode !== "settings" && settingsView) settingsView.clearUnsavedSecrets()
+  onVisibleChanged: if (!visible) { player.stop(); playWhenReady = false; if (notesEditor) notesEditor.flush(); if (settingsView) settingsView.clearUnsavedSecrets() }
   Shortcut { sequence: "Escape"; enabled: root.visible; onActivated: root.visible = false }
   Shortcut { sequence: "Ctrl+F"; enabled: root.visible; onActivated: searchField.forceActiveFocus() }
 
