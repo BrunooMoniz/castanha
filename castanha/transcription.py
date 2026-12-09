@@ -243,7 +243,7 @@ class GroqTranscriber(BaseTranscriber):
             method="POST",
         )
 
-        with urllib.request.urlopen(req, timeout=180) as resp:
+        with urlopen_no_redirect(req, timeout=180) as resp:
             # Corpo limitado antes do parse: um endpoint que responde um stream
             # sem fim consumiria memória até derrubar o processo.
             return read_json_bounded(resp)
@@ -282,6 +282,8 @@ class GroqTranscriber(BaseTranscriber):
                 else:
                     # 400, 401, 413: repetir não muda nada.
                     raise RuntimeError(f"Groq recusou o áudio (HTTP {e.code}): {corpo}") from e
+            except RedirectRefusedError as e:
+                raise RuntimeError(str(e)) from e
             except (OSError, http.client.HTTPException, ValueError) as e:
                 # URLError, timeout de socket, conexão derrubada, resposta
                 # truncada (IncompleteRead) ou JSON pela metade.
@@ -401,7 +403,7 @@ class DeepgramTranscriber(BaseTranscriber):
             method="POST",
         )
 
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urlopen_no_redirect(req, timeout=120) as resp:
             # Idem Groq: teto do lado de quem lê, sem confiar no Content-Length.
             data = read_json_bounded(resp)
 
@@ -522,6 +524,8 @@ class OpenAICompatibleTranscriber(BaseTranscriber):
                     espera = pedido or espera
                 else:
                     raise RuntimeError(f"Servidor de transcrição recusou o áudio (HTTP {e.code}): {corpo_seguro}") from e
+            except RedirectRefusedError as e:
+                raise RuntimeError(str(e)) from e
             except (OSError, http.client.HTTPException, ValueError) as e:
                 ultimo = RuntimeError(sanitize_secret_text(e, [self.api_key]))
             if tentativa < attempts:
@@ -1012,7 +1016,7 @@ class VpsTranscriber(BaseTranscriber):
             headers["Authorization"] = f"Bearer {self.auth_token}"
 
         req = urllib.request.Request(self.endpoint, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=300) as resp:
+        with urlopen_no_redirect(req, timeout=300) as resp:
             data = read_json_bounded(resp)
 
         return TranscriptionResult(

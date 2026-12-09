@@ -158,8 +158,10 @@ class CastanhaEngine:
                 "none",
             ):
                 return "", "failed", str(e)
+            host = str((self.config.get("transcription", {}) or {}).get("vps_ssh_host") or "").strip()
+            if not host:
+                return "", "failed", str(e)
             print(f"[Castanha] Erro no transcritor primário: {e}. Tentando VPS local como fallback...", file=sys.stderr)
-            host = (self.config.get("transcription", {}) or {}).get("vps_ssh_host") or "zinom-vps"
             try:
                 trans_res = VpsSshTranscriber(host).transcribe(audio_path, mode=mode)
                 return trans_res.text, trans_res.provider, None
@@ -682,7 +684,9 @@ class CastanhaEngine:
                                     "none",
                                 )):
                             raise
-                        host = self.config.get("transcription", {}).get("vps_ssh_host", "zinom-vps")
+                        host = str((self.config.get("transcription") or {}).get("vps_ssh_host") or "").strip()
+                        if not host:
+                            raise
                         transcription = VpsSshTranscriber(host).transcribe(source, mode=mode)
                     if not transcription.text.strip():
                         raise RuntimeError("Transcrição vazia; áudio preservado para nova tentativa")

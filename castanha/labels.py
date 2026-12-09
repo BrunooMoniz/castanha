@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 from castanha.config import get_config_file, save_config
 from castanha.durability import atomic_write, meeting_lock, write_json
 from castanha.library import LibraryError, _component
-from castanha.secure_io import read_private_json
+from castanha.secure_io import open_regular_under, read_private_json, read_regular_under
 from castanha.storage import MeetingStorage
 
 LABEL_COLORS = (
@@ -150,25 +150,35 @@ def rename_label(label_id: str, name: Optional[str] = None, color: Optional[str]
     return dict(target)
 
 
-def _read_regular_text(path: Path, max_bytes: int = MAX_SILVER_BYTES) -> Optional[str]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+def _read_regular_under(
+    root: Path,
+    *parts: str,
+    max_bytes: int = MAX_SILVER_BYTES,
+    allow_hidden_leaf: bool = False,
+) -> Optional[str]:
+    """Lê texto UTF-8 validando cada componente com dir_fd + O_NOFOLLOW|O_DIRECTORY."""
     try:
-        fd = os.open(path, flags)
+        return read_regular_under(
+            root,
+            *parts,
+            max_bytes=max_bytes,
+            truncate=False,
+            allow_hidden_leaf=allow_hidden_leaf,
+            decode_errors="strict",
+        )
+    except (ValueError, OSError, UnicodeError) as exc:
+        raise LabelError(f"Arquivo local recusado por segurança ou ilegível: {'/'.join(parts)}") from exc
+
+
+def _assert_regular_or_missing(root: Path, *parts: str) -> None:
+    """Garante que o arquivo alvo sob `root` ou não existe ou é regular sem symlinks no caminho."""
+    try:
+        fd = open_regular_under(root, *parts)
     except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise LabelError(f"Arquivo local recusado por segurança: {path.name}") from exc
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
-            raise LabelError(f"Arquivo inválido ou grande demais: {path.name}")
-        with os.fdopen(os.dup(fd), "rb") as handle:
-            data = handle.read(max_bytes + 1)
-        if len(data) > max_bytes:
-            raise LabelError(f"Arquivo excede o limite permitido: {path.name}")
-        return data.decode("utf-8")
-    finally:
-        os.close(fd)
+        return
+    except (ValueError, OSError) as exc:
+        raise LabelError(f"Arquivo local recusado por segurança ou ilegível: {'/'.join(parts)}") from exc
+    os.close(fd)
 
 
 def parse_frontmatter_labels(silver_text: str) -> List[str]:
@@ -211,11 +221,12 @@ def parse_frontmatter_labels(silver_text: str) -> List[str]:
     return sorted({lbl.strip().lower() for lbl in labels if isinstance(lbl, str) and lbl.strip()})
 
 
-def _update_silver_frontmatter_labels(silver_path: Path, labels: List[str]) -> None:
+def _update_silver_frontmatter_labels(silver_dir: Path, slug: str, labels: List[str]) -> None:
     """Atualiza/insere `labels:` no frontmatter preservando o resto do arquivo byte a byte."""
-    text = _read_regular_text(silver_path)
+    text = _read_regular_under(silver_dir, f"{slug}.md")
     if text is None:
         return
+    silver_path = silver_dir / f"{slug}.md"
     match = _FM_RE.match(text)
     if not match:
         return
@@ -286,16 +297,23 @@ def get_meeting_labels(slug: str, storage: Optional[MeetingStorage] = None) -> L
     except LibraryError as exc:
         raise LabelError(str(exc)) from exc
     storage = storage or MeetingStorage()
-    meta_path = storage.bronze_dir / slug / "metadata.json"
-    meta_text = _read_regular_text(meta_path)
+    meta_text = _read_regular_under(storage.bronze_dir, slug, "metadata.json")
+    meta: Optional[Dict[str, Any]] = None
     if meta_text is not None:
         try:
-            meta = json.loads(meta_text)
-        except ValueError:
-            meta = None
-        if isinstance(meta, dict) and "labels" in meta:
-            return _normalize_meeting_label_ids(meta.get("labels"))
-    silver_text = _read_regular_text(storage.silver_dir / f"{slug}.md")
+            parsed = json.loads(meta_text)
+        except ValueError as exc:
+            raise LabelError(f"Metadados da reunião corrompidos: {slug}") from exc
+        if not isinstance(parsed, dict):
+            raise LabelError(f"Metadados da reunião inválidos: {slug}")
+        meta = parsed
+    if meta is not None and "labels" in meta:
+        raw_labels = meta.get("labels")
+        if raw_labels is not None and not isinstance(raw_labels, list):
+            raise LabelError(f"Campo labels inválido em metadata.json: {slug}")
+        _assert_regular_or_missing(storage.silver_dir, f"{slug}.md")
+        return _normalize_meeting_label_ids(raw_labels)
+    silver_text = _read_regular_under(storage.silver_dir, f"{slug}.md")
     if silver_text is not None:
         return parse_frontmatter_labels(silver_text)
     return []
@@ -305,18 +323,24 @@ def _write_meeting_labels(slug: str, clean_ids: List[str], storage: MeetingStora
     bronze_dir = storage.bronze_dir / slug
     silver_path = storage.silver_dir / f"{slug}.md"
 
-    bronze_exists = bronze_dir.exists() and not bronze_dir.is_symlink() and bronze_dir.is_dir()
-    silver_exists = silver_path.exists() and not silver_path.is_symlink() and silver_path.is_file()
+    if bronze_dir.is_symlink() or silver_path.is_symlink():
+        raise LabelError(f"Caminho de reunião recusado por segurança: {slug}")
+
+    bronze_exists = bronze_dir.exists() and bronze_dir.is_dir()
+    silver_exists = silver_path.exists() and silver_path.is_file()
     if not bronze_exists and not silver_exists:
         raise LabelError(f"Reunião não encontrada: {slug}")
 
     if bronze_exists:
         with meeting_lock(bronze_dir):
             meta_path = bronze_dir / "metadata.json"
-            meta_text = _read_regular_text(meta_path)
+            meta_text = _read_regular_under(storage.bronze_dir, slug, "metadata.json")
             meta: Dict[str, Any] = {}
             if meta_text is not None:
-                parsed = json.loads(meta_text)
+                try:
+                    parsed = json.loads(meta_text)
+                except ValueError as exc:
+                    raise LabelError("metadata.json corrompido.") from exc
                 if not isinstance(parsed, dict):
                     raise LabelError("metadata.json inválido.")
                 meta = parsed
@@ -324,7 +348,7 @@ def _write_meeting_labels(slug: str, clean_ids: List[str], storage: MeetingStora
             write_json(meta_path, meta)
 
     if silver_exists:
-        _update_silver_frontmatter_labels(silver_path, clean_ids)
+        _update_silver_frontmatter_labels(storage.silver_dir, slug, clean_ids)
 
     return list(clean_ids)
 
@@ -595,8 +619,8 @@ def check_access_profile(profile_id: str, storage: Optional[MeetingStorage] = No
     for slug in slugs:
         try:
             labels = get_meeting_labels(slug, storage)
-        except LabelError:
-            labels = []
+        except (LabelError, ValueError, OSError):
+            continue
         if meeting_allowed(labels, profile):
             allowed_slugs.append(slug)
     total = len(slugs)
@@ -656,8 +680,10 @@ def _validate_export_dir(target: str, storage: MeetingStorage) -> Path:
 
 
 def _read_export_manifest(dest: Path) -> Set[str]:
-    manifest_path = dest / EXPORT_MANIFEST
-    text = _read_regular_text(manifest_path, max_bytes=1024 * 1024)
+    try:
+        text = _read_regular_under(dest, EXPORT_MANIFEST, max_bytes=1024 * 1024, allow_hidden_leaf=True)
+    except LabelError as exc:
+        raise AccessError(str(exc)) from exc
     if text is None:
         return set()
     try:
@@ -693,8 +719,10 @@ def export_access_profile(
     exported_files: List[str] = []
 
     for slug in check["allowed_slugs"]:
-        silver_path = storage.silver_dir / f"{slug}.md"
-        content = _read_regular_text(silver_path)
+        try:
+            content = _read_regular_under(storage.silver_dir, f"{slug}.md")
+        except (LabelError, ValueError, OSError):
+            continue
         if content is None:
             continue
         filename = f"{slug}.md"

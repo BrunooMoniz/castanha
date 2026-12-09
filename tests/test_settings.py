@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from castanha.config import get_config_file, load_config, redact_secrets, save_config
-from castanha.settings import SettingsError, get_settings, save_settings, test_connection
+from castanha.settings import SettingsError, get_settings, save_settings, test_connection as run_test_connection
 from castanha.transcription import GroqTranscriber, TranscriptionPending, get_transcriber
 
 REPO = Path(__file__).resolve().parents[1]
@@ -217,7 +217,7 @@ class TestSettingsAndCli(unittest.TestCase):
         self.assertFalse(get_config_file().exists())
 
         # Anthropic com x-api-key
-        res_ant = test_connection({
+        res_ant = run_test_connection({
             "target": "llm",
             "provider": "anthropic",
             "anthropic_base_url": f"http://127.0.0.1:{srv.server_port}",
@@ -227,7 +227,7 @@ class TestSettingsAndCli(unittest.TestCase):
         self.assertIn("claude-sonnet-4-20250514", res_ant["models"])
 
         # Erro 401 nunca vaza o segredo na mensagem
-        res_err = test_connection({
+        res_err = run_test_connection({
             "target": "llm",
             "provider": "openai_compatible",
             "openai_base_url": base,
@@ -269,9 +269,9 @@ class TestSettingsAndCli(unittest.TestCase):
                 save_settings({"llm": {"openclaw_ssh_host": bad}})
 
             with patch("castanha.settings.subprocess.run") as run_mock:
-                r1 = test_connection({"target": "transcription", "provider": "vps_ssh", "vps_ssh_host": bad})
-                r2 = test_connection({"target": "llm", "provider": "hermes_ssh", "hermes_ssh_host": bad})
-                r3 = test_connection({"target": "llm", "provider": "openclaw_ssh", "openclaw_ssh_host": bad})
+                r1 = run_test_connection({"target": "transcription", "provider": "vps_ssh", "vps_ssh_host": bad})
+                r2 = run_test_connection({"target": "llm", "provider": "hermes_ssh", "hermes_ssh_host": bad})
+                r3 = run_test_connection({"target": "llm", "provider": "openclaw_ssh", "openclaw_ssh_host": bad})
             self.assertFalse(r1["ok"])
             self.assertFalse(r2["ok"])
             self.assertFalse(r3["ok"])
@@ -280,7 +280,7 @@ class TestSettingsAndCli(unittest.TestCase):
         # Host válido funciona e sempre passa "--" antes do host no comando ssh
         with patch("castanha.settings.subprocess.run") as run_mock:
             run_mock.return_value = subprocess.CompletedProcess(["ssh"], 0, "", "")
-            res = test_connection({"target": "transcription", "provider": "vps_ssh", "vps_ssh_host": "user@demo-vps:22"})
+            res = run_test_connection({"target": "transcription", "provider": "vps_ssh", "vps_ssh_host": "user@demo-vps:22"})
         self.assertTrue(res["ok"])
         cmd = run_mock.call_args.args[0]
         self.assertIn("--", cmd)
@@ -323,13 +323,13 @@ class TestSettingsAndCli(unittest.TestCase):
         self.addCleanup(redir_srv.server_close)
         self.addCleanup(redir_srv.shutdown)
 
-        r_oa = test_connection({
+        r_oa = run_test_connection({
             "target": "llm",
             "provider": "openai_compatible",
             "openai_base_url": f"http://127.0.0.1:{redir_srv.server_port}/v1",
             "openai_api_key": "sk-secret-must-not-redirect",
         })
-        r_ant = test_connection({
+        r_ant = run_test_connection({
             "target": "llm",
             "provider": "anthropic",
             "anthropic_base_url": f"http://127.0.0.1:{redir_srv.server_port}",

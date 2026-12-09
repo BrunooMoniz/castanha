@@ -877,6 +877,8 @@ class MeetingSummarizer:
                         pass
                 else:
                     raise LlmUnavailable(f"erro HTTP {e.code} no provedor OpenAI-compatible")
+            except RedirectRefusedError as e:
+                raise LlmUnavailable(str(e)) from e
             except OSError as e:
                 ultimo = f"sem rede para provedor OpenAI-compatible ({e.__class__.__name__})"
             except (KeyError, IndexError, ValueError, TypeError) as e:
@@ -943,6 +945,8 @@ class MeetingSummarizer:
                         pass
                 else:
                     raise LlmUnavailable(f"erro HTTP {e.code} na Anthropic")
+            except RedirectRefusedError as e:
+                raise LlmUnavailable(str(e)) from e
             except OSError as e:
                 ultimo = f"sem rede para Anthropic ({e.__class__.__name__})"
             except (KeyError, IndexError, ValueError, TypeError) as e:
@@ -1021,7 +1025,7 @@ class MeetingSummarizer:
         for tentativa in range(1, LLM_ATTEMPTS + 1):
             espera = float(2 ** tentativa)
             try:
-                with urllib.request.urlopen(req, timeout=120) as resp:
+                with urlopen_no_redirect(req, timeout=120) as resp:
                     # Teto no corpo antes do parse: resposta sem fim da LLM
                     # não pode virar consumo de memória ilimitado.
                     res = read_json_bounded(resp)
@@ -1076,6 +1080,8 @@ class MeetingSummarizer:
                 else:
                     print(f"[Castanha] Erro na chamada LLM: HTTP {e.code}: {corpo_seguro[:200]}", file=sys.stderr)
                     return ""
+            except RedirectRefusedError as e:
+                raise LlmUnavailable(str(e)) from e
             except OSError as e:
                 print(f"[Castanha] Sem rede para a LLM: {e}", file=sys.stderr)
                 ultimo = "sem rede para a Groq"

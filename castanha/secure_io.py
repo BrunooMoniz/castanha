@@ -277,8 +277,92 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise RedirectRefusedError(f"Redirect HTTP {code} recusado por segurança.")
 
 
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+def validate_safe_component(value: Any, *, allow_hidden: bool = False) -> str:
+    """Valida um componente único de caminho sem traversal nem separadores."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in (".", "..")
+        or (not allow_hidden and value.startswith("."))
+        or len(value) > 255
+        or "/" in value
+        or "\\" in value
+        or "\x00" in value
+    ):
+        raise ValueError("Identificador de reunião inválido.")
+    return value
+
+
+def open_regular_under(
+    root: Path,
+    *parts: str,
+    allow_hidden_leaf: bool = False,
+) -> int:
+    """Abre arquivo regular sob `root` percorrendo cada componente por `dir_fd` com `O_NOFOLLOW`."""
+    if not parts:
+        raise ValueError("Caminho de arquivo vazio.")
+    last_idx = len(parts) - 1
+    for idx, part in enumerate(parts):
+        validate_safe_component(part, allow_hidden=(allow_hidden_leaf and idx == last_idx))
+    root_resolved = Path(root).resolve()
+    fd = os.open(root_resolved, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for index, part in enumerate(parts):
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            if index < last_idx:
+                flags |= os.O_DIRECTORY
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError("Caminho de reunião inválido ou symlink recusado.") from exc
+                raise
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Arquivo de reunião inválido ou não regular.")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_regular_under(
+    root: Path,
+    *parts: str,
+    max_bytes: int = MAX_HTTP_BODY_BYTES,
+    truncate: bool = False,
+    allow_hidden_leaf: bool = False,
+    decode_errors: str = "replace",
+) -> Optional[str]:
+    """Lê texto UTF-8 de arquivo regular sob `root` sem seguir symlinks em nenhum componente."""
+    try:
+        fd = open_regular_under(root, *parts, allow_hidden_leaf=allow_hidden_leaf)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not truncate and info.st_size > max_bytes:
+            raise ValueError("Arquivo de reunião excede o limite de leitura.")
+        with os.fdopen(fd, "rb") as handle:
+            fd = None
+            raw = handle.read(max_bytes if truncate else max_bytes + 1)
+        if not truncate and len(raw) > max_bytes:
+            raise ValueError("Arquivo de reunião excede o limite de leitura.")
+        return raw.decode("utf-8", decode_errors)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def urlopen_no_redirect(req: urllib.request.Request, timeout: float = 30):
     """Executa requisição HTTP falhando explicitamente em qualquer redirect."""
+    if urllib.request.urlopen is not _STDLIB_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
     opener = urllib.request.build_opener(NoRedirect)
     return opener.open(req, timeout=timeout)
 

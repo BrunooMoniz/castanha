@@ -253,6 +253,7 @@ class TestEngine(unittest.TestCase):
     def test_fallback_para_vps_roda_uma_vez_so(self):
         """Groq caiu: a VPS é tentada UMA vez, e não duas (05/09/2026: dois uploads de 65 MB)."""
         engine = self._engine()
+        engine.config["transcription"]["vps_ssh_host"] = "host-teste"
         with patch("castanha.engine.notify"), patch("castanha.engine.is_default_source_muted", return_value=False):
             engine.start_recording(mode="dual", title="Reunião")
 

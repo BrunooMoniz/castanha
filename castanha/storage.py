@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from castanha.config import load_config
 from castanha.durability import atomic_write, write_json
 from castanha.i18n import t
+from castanha.secure_io import open_regular_under, read_regular_under, validate_safe_component
 
 AUDIO_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".opus", ".flac", ".aac"}
 MAX_MEETING_FILE_BYTES = 8 * 1024 * 1024
@@ -21,43 +22,12 @@ MAX_MEETING_FILE_BYTES = 8 * 1024 * 1024
 
 def _validate_slug(slug: Any) -> str:
     """Valida um identificador de reunião como componente único seguro (sem path traversal)."""
-    if (not isinstance(slug, str) or not slug or slug.startswith(".") or len(slug) > 255
-            or "/" in slug or "\\" in slug or "\x00" in slug):
-        raise ValueError("Identificador de reunião inválido.")
-    return slug
+    return validate_safe_component(slug, allow_hidden=False)
 
 
 def _open_regular_under(root: Path, *parts: str) -> int:
     """Abre um arquivo regular dentro de `root` percorrendo por descritores sem seguir symlinks."""
-    if not parts:
-        raise ValueError("Caminho de arquivo vazio.")
-    for part in parts:
-        _validate_slug(part)
-    root_resolved = Path(root).resolve()
-    try:
-        fd = os.open(root_resolved, os.O_RDONLY | os.O_DIRECTORY)
-    except FileNotFoundError:
-        raise
-    try:
-        for index, part in enumerate(parts):
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-            if index < len(parts) - 1:
-                flags |= os.O_DIRECTORY
-            try:
-                child = os.open(part, flags, dir_fd=fd)
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    raise ValueError("Caminho de reunião inválido ou symlink recusado.") from exc
-                raise
-            os.close(fd)
-            fd = child
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("Arquivo de reunião inválido ou não regular.")
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
+    return open_regular_under(root, *parts)
 
 
 def _read_regular_under(
@@ -67,23 +37,7 @@ def _read_regular_under(
     truncate: bool = False,
 ) -> Optional[str]:
     """Lê texto UTF-8 de um arquivo regular dentro de `root` sem seguir symlinks."""
-    try:
-        fd = _open_regular_under(root, *parts)
-    except FileNotFoundError:
-        return None
-    try:
-        info = os.fstat(fd)
-        if not truncate and info.st_size > max_bytes:
-            raise ValueError("Arquivo de reunião excede o limite de leitura.")
-        with os.fdopen(fd, "rb") as handle:
-            fd = None
-            raw = handle.read(max_bytes if truncate else max_bytes + 1)
-        if not truncate and len(raw) > max_bytes:
-            raise ValueError("Arquivo de reunião excede o limite de leitura.")
-        return raw.decode("utf-8", "replace")
-    finally:
-        if fd is not None:
-            os.close(fd)
+    return read_regular_under(root, *parts, max_bytes=max_bytes, truncate=truncate)
 
 def format_bytes(size: int) -> str:
     """Formata tamanho de arquivo em formato legível (KB, MB, GB)."""
@@ -669,12 +623,15 @@ class MeetingStorage:
             return results
 
         def _get_mtime(s: str) -> float:
-            sf = self.silver_dir / f"{s}.md"
-            if sf.exists() and not sf.is_symlink():
-                return sf.stat().st_mtime
-            bd = self.bronze_dir / s
-            if bd.exists() and not bd.is_symlink():
-                return bd.stat().st_mtime
+            try:
+                sf = self.silver_dir / f"{s}.md"
+                if sf.exists() and not sf.is_symlink():
+                    return sf.stat().st_mtime
+                bd = self.bronze_dir / s
+                if bd.exists() and not bd.is_symlink():
+                    return bd.stat().st_mtime
+            except OSError:
+                return 0.0
             return 0.0
 
         sorted_slugs = sorted(slugs, key=_get_mtime, reverse=True)
@@ -682,16 +639,19 @@ class MeetingStorage:
         for slug in sorted_slugs:
             if len(results) >= limit:
                 break
+            silver_file = self.silver_dir / f"{slug}.md"
+            bronze_dir = self.bronze_dir / slug
+            if silver_file.is_symlink() or bronze_dir.is_symlink():
+                continue
             try:
                 meta, meta_unreadable = self._read_bronze_metadata_checked(slug)
-            except ValueError:
+            except (ValueError, OSError):
                 continue
             if profile is not None and meta_unreadable:
                 continue
-            silver_file = self.silver_dir / f"{slug}.md"
             try:
                 meeting_labels = self._meeting_labels(meta, silver_file, slug=slug)
-            except ValueError:
+            except (ValueError, OSError):
                 continue
             if profile is not None and not meeting_allowed(meeting_labels, profile):
                 continue

@@ -423,6 +423,120 @@ class TestLabelsAndAccess(unittest.TestCase):
         listed_notes = self.storage.list_recent_meetings(limit=20, labels=["clientes"])
         self.assertEqual([n["slug"] for n in listed_notes], [slug])
 
+    def test_p0_dir_symlink_and_unreadable_corrupt_metadata_fail_closed(self):
+        create_label("Private", color="red")
+        create_label("Public", color="green")
+        set_meeting_labels("2026-01-10_1000_client-call", ["public"], self.storage)
+
+        export_dir = self.root / "fail-closed-export"
+        export_dir.mkdir()
+        save_access_profile({
+            "id": "permissive-except-private",
+            "name": "Permissive Except Private",
+            "mode": "all_except",
+            "allowed_labels": [],
+            "denied_labels": ["private"],
+            "include_unlabeled": True,
+            "export_dir": str(export_dir),
+        })
+
+        # (a) Diretório symlink em bronze/<slug> apontando para pasta forjada com label pública
+        fake_bronze = self.root / "forged-bronze"
+        fake_bronze.mkdir()
+        (fake_bronze / "metadata.json").write_text(
+            json.dumps({"slug": "2026-01-20_1000_dir-link", "labels": ["public"]}),
+            encoding="utf-8",
+        )
+        slug_dir_link = "2026-01-20_1000_dir-link"
+        (self.storage.bronze_dir / slug_dir_link).symlink_to(fake_bronze)
+        (self.storage.silver_dir / f"{slug_dir_link}.md").write_text(
+            '---\ntitle: "Dir Link"\n---\n\n# Dir Link\n\nSecret body.\n',
+            encoding="utf-8",
+        )
+        with self.assertRaises(LabelError):
+            get_meeting_labels(slug_dir_link, self.storage)
+
+        # (b1) metadata.json symlink apontando para JSON forjado com label pública
+        slug_meta_link = "2026-01-21_1000_meta-link"
+        (self.storage.bronze_dir / slug_meta_link).mkdir(parents=True, exist_ok=True)
+        (self.storage.bronze_dir / slug_meta_link / "metadata.json").symlink_to(fake_bronze / "metadata.json")
+        (self.storage.silver_dir / f"{slug_meta_link}.md").write_text(
+            '---\ntitle: "Meta Link"\n---\n\n# Meta Link\n',
+            encoding="utf-8",
+        )
+        with self.assertRaises(LabelError):
+            get_meeting_labels(slug_meta_link, self.storage)
+
+        # (b2) metadata.json corrompido (JSON inválido)
+        slug_corrupt = "2026-01-22_1000_corrupt-meta"
+        (self.storage.bronze_dir / slug_corrupt).mkdir(parents=True, exist_ok=True)
+        (self.storage.bronze_dir / slug_corrupt / "metadata.json").write_text("{broken json", encoding="utf-8")
+        (self.storage.silver_dir / f"{slug_corrupt}.md").write_text(
+            '---\ntitle: "Corrupt Meta"\n---\n\n# Corrupt Meta\n',
+            encoding="utf-8",
+        )
+        with self.assertRaises(LabelError):
+            get_meeting_labels(slug_corrupt, self.storage)
+
+        # (b3) metadata.json ilegível (chmod 000)
+        slug_unreadable = "2026-01-23_1000_chmod000-meta"
+        (self.storage.bronze_dir / slug_unreadable).mkdir(parents=True, exist_ok=True)
+        unreadable_meta = self.storage.bronze_dir / slug_unreadable / "metadata.json"
+        unreadable_meta.write_text(json.dumps({"slug": slug_unreadable, "labels": ["private"]}), encoding="utf-8")
+        (self.storage.silver_dir / f"{slug_unreadable}.md").write_text(
+            '---\ntitle: "Unreadable Meta"\n---\n\n# Unreadable Meta\n',
+            encoding="utf-8",
+        )
+        unreadable_meta.chmod(0o000)
+        self.addCleanup(lambda p=unreadable_meta: p.exists() and p.chmod(0o600))
+        if os.geteuid() != 0:
+            with self.assertRaises(LabelError):
+                get_meeting_labels(slug_unreadable, self.storage)
+
+        # (b4) silver/<slug>.md symlink mesmo com metadata.json legítimo
+        slug_silver_link = "2026-01-24_1000_silver-link"
+        (self.storage.bronze_dir / slug_silver_link).mkdir(parents=True, exist_ok=True)
+        (self.storage.bronze_dir / slug_silver_link / "metadata.json").write_text(
+            json.dumps({"slug": slug_silver_link, "labels": ["public"]}),
+            encoding="utf-8",
+        )
+        outside = self.root / "outside-silver.md"
+        outside.write_text("# Outside\n", encoding="utf-8")
+        (self.storage.silver_dir / f"{slug_silver_link}.md").symlink_to(outside)
+        with self.assertRaises(LabelError):
+            get_meeting_labels(slug_silver_link, self.storage)
+
+        # check_access_profile e export_access_profile devem negar TODOS os 5 casos (nunca cair em labels=[])
+        chk = check_access_profile("permissive-except-private", self.storage)
+        for blocked in (slug_dir_link, slug_meta_link, slug_corrupt, slug_silver_link):
+            self.assertNotIn(blocked, chk["allowed_slugs"])
+        if os.geteuid() != 0:
+            self.assertNotIn(slug_unreadable, chk["allowed_slugs"])
+        self.assertIn("2026-01-10_1000_client-call", chk["allowed_slugs"])
+
+        exp = export_access_profile("permissive-except-private", storage=self.storage)
+        for blocked in (slug_dir_link, slug_meta_link, slug_corrupt, slug_silver_link):
+            self.assertNotIn(f"{blocked}.md", exp["exported_files"])
+            self.assertFalse((export_dir / f"{blocked}.md").exists())
+        if os.geteuid() != 0:
+            self.assertNotIn(f"{slug_unreadable}.md", exp["exported_files"])
+            self.assertFalse((export_dir / f"{slug_unreadable}.md").exists())
+        self.assertIn("2026-01-10_1000_client-call.md", exp["exported_files"])
+
+        # (c) MeetingStorage.list_recent_meetings não crasheia com chmod 000 e exclui sob profile
+        all_recent = self.storage.list_recent_meetings(limit=50)
+        all_slugs = [m["slug"] for m in all_recent]
+        self.assertIn("2026-01-10_1000_client-call", all_slugs)
+
+        prof_recent = self.storage.list_recent_meetings(limit=50, profile_id="permissive-except-private")
+        prof_slugs = [m["slug"] for m in prof_recent]
+        self.assertIn("2026-01-10_1000_client-call", prof_slugs)
+        for blocked in (slug_dir_link, slug_meta_link, slug_corrupt, slug_silver_link):
+            self.assertNotIn(blocked, prof_slugs)
+        if os.geteuid() != 0:
+            self.assertNotIn(slug_unreadable, prof_slugs)
+
+
 
 if __name__ == "__main__":
     unittest.main()

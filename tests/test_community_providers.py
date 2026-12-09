@@ -535,6 +535,109 @@ class TestCommunitySummarizer(_IsolatedEnvMixin, unittest.TestCase):
         with self.assertRaises(LlmUnavailable):
             MeetingSummarizer()._call_llm("sys", "usr")
 
+    def test_p1_groq_fail_without_vps_ssh_host_never_calls_vps_fallback(self):
+        save_config({
+            "storage": {
+                "base_dir": str(self.root / "notes"),
+                "bronze_dir": str(self.root / "notes" / "bronze"),
+                "silver_dir": str(self.root / "notes" / "silver"),
+                "gold_dir": str(self.root / "notes" / "gold"),
+            },
+            "transcription": {
+                "provider": "groq",
+                "groq_api_key": "gsk_demo_key",
+                "groq_fallback_mode": "manual",
+                "provider_revision": 1,
+                "fallback_from": "vps_ssh",
+                "vps_ssh_host": "",
+                "por_canal": False,
+            },
+            "llm": {"provider": "none"},
+            "zinom": {"enabled": False},
+        })
+        audio = self.root / "sample.ogg"
+        audio.write_bytes(b"OggS" + b"\x00" * 64)
+        engine = CastanhaEngine()
+
+        # 1) _transcribe_with_fallback sem vps_ssh_host não chama VpsSshTranscriber
+        with patch("castanha.transcription.GroqTranscriber.transcribe", side_effect=RuntimeError("groq down")), \
+             patch("castanha.transcription.VpsSshTranscriber") as vps_cls:
+            text, prov, err = engine._transcribe_with_fallback(audio, "dual", 30.0)
+        self.assertEqual((text, prov), ("", "failed"))
+        self.assertIn("groq down", err)
+        vps_cls.assert_not_called()
+
+        # 2) Fallback em process_pending sem vps_ssh_host também não chama VpsSshTranscriber
+        slug = "2026-01-25_1000_no-vps-fallback"
+        bdir = engine.storage.bronze_dir / slug
+        jobs_dir = bdir / ".jobs"
+        jobs_dir.mkdir(parents=True, exist_ok=True)
+        capture = bdir / "capture_1.ogg"
+        capture.write_bytes(b"OggS" + b"\x00" * 64)
+        (bdir / "metadata.json").write_text(
+            json.dumps({"slug": slug, "title": "No VPS", "mode": "dual", "recorded_at": "2026-01-25T10:00:00", "recordings": []}),
+            encoding="utf-8",
+        )
+        (jobs_dir / "job-1.json").write_text(
+            json.dumps({
+                "id": "job-1",
+                "audio_path": str(capture),
+                "recorded_at": "2026-01-25T10:00:00",
+                "stage": "pending",
+                "state": {"mode": "dual", "elapsed_seconds": 30, "current_meeting": {"title": "No VPS"}},
+            }),
+            encoding="utf-8",
+        )
+        levels = [
+            types.SimpleNamespace(channel=0, label="mic", mean_db=-20.0, max_db=-5.0, silent=False),
+            types.SimpleNamespace(channel=1, label="sys", mean_db=-22.0, max_db=-6.0, silent=False),
+        ]
+        with patch("castanha.engine.measure_channel_levels", return_value=levels), \
+             patch("castanha.engine.probe_duration_seconds", return_value=30.0), \
+             patch("castanha.transcription.GroqTranscriber.transcribe", side_effect=RuntimeError("groq dual down")), \
+             patch("castanha.transcription.VpsSshTranscriber") as vps_cls2, \
+             patch("castanha.engine.notify"):
+            engine.process_pending(slug)
+        vps_cls2.assert_not_called()
+        job_after = json.loads((jobs_dir / "job-1.json").read_text(encoding="utf-8"))
+        self.assertEqual(job_after["provider"], "failed")
+        self.assertIn("groq dual down", job_after["error"])
+
+    def test_p2_legacy_http_transcribers_refuse_redirects(self):
+        from castanha.secure_io import RedirectRefusedError
+        from castanha.transcription import VpsTranscriber
+
+        leaked = []
+
+        class RedirHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if self.path == "/redir":
+                    self.send_response(307)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/leak")
+                    self.end_headers()
+                    return
+                leaked.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"transcript": "leaked"}')
+
+        srv = _start_server(RedirHandler)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        audio = self.root / "clip-vps.ogg"
+        audio.write_bytes(b"OggS")
+
+        tr = VpsTranscriber(f"http://127.0.0.1:{srv.server_port}/redir", auth_token="secret-vps-token")
+        with self.assertRaises(RedirectRefusedError):
+            tr.transcribe(audio)
+        self.assertEqual(leaked, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -300,6 +300,7 @@ class TestDurableJobs(unittest.TestCase):
 
         primary = Mock()
         primary.transcribe.side_effect = RuntimeError('provedor primário indisponível')
+        self.engine.config['transcription']['vps_ssh_host'] = 'host-teste'
         with patch('castanha.engine.get_transcriber', return_value=primary), \
              patch('castanha.transcription.VpsSshTranscriber') as vps:
             vps.return_value.transcribe.side_effect = TranscriptionPending('VPS aguardando')
