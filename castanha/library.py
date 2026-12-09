@@ -86,6 +86,26 @@ def _notes(silver):
     return re.split(r'(?:\A|\n)## 📝 Transcrição[^\n]*', value, maxsplit=1)[0].strip()
 
 
+def _silver_head_labels(silver_dir, slug):
+    """Lê somente o topo do Silver (sem carregar a transcrição inteira) para extrair labels do frontmatter."""
+    try:
+        fd = _open(silver_dir, slug + '.md')
+    except OSError:
+        return []
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return []
+        with os.fdopen(fd, 'rb') as handle:
+            fd = None
+            head = handle.read(16384).decode('utf-8', 'replace')
+    finally:
+        if fd is not None:
+            os.close(fd)
+    from castanha.labels import parse_frontmatter_labels
+    return parse_frontmatter_labels(head)
+
+
 class MeetingLibrary:
     def __init__(self, storage=None):
         self.storage = storage or MeetingStorage()
@@ -191,6 +211,13 @@ class MeetingLibrary:
         cleanup_pending = meta.get('cleanup_status') == 'pending' or delivery.get('status') == 'pending_cleanup'
         if cleanup_pending:
             pending = True
+        raw_labels = meta.get('labels')
+        if isinstance(raw_labels, list):
+            meeting_labels = sorted({str(x).strip().lower() for x in raw_labels if isinstance(x, str) and x.strip()})
+        elif present['has_summary']:
+            meeting_labels = _silver_head_labels(self.storage.silver_dir, slug)
+        else:
+            meeting_labels = []
         entry = {'content_status': content_status,
                  'recording_revision': int(_number(meta.get('recording_revision'))),
                  'can_reprocess': bool(meta.get('can_reprocess', bool(audio))),
@@ -200,6 +227,7 @@ class MeetingLibrary:
                  'remote_cleanup_required': meta.get('remote_cleanup_required') is True or delivery.get('status') in ('ok', 'success', 'synced', 'pending_cleanup'),
                  'source': _text(meta.get('source')), 'slug': slug, 'title': _text(meta.get('title')) or _title_from_slug(slug),
                  'when': _text(meta.get('recorded_at')), 'duration_seconds': _number(meta.get('duration_seconds')),
+                 'labels': meeting_labels,
                  'status': 'pending' if pending else 'empty' if content_status == 'empty' else 'complete',
                  'status_label': ('Limpeza no Zinom pendente' if cleanup_pending else 'Sem gravações válidas' if content_status == 'empty' else 'Reprocessando os áudios atuais' if content_status == 'rebuilding' else 'Áudios alterados · reprocessamento necessário' if invalidated else 'Resumo local pronto' if manual and not pending else 'Anotações locais' if manual else 'Gravação sem áudio detectado' if meta.get('audio_status') == 'sem_audio'
                      else 'Microfone sem áudio na gravação' if meta.get('audio_status') == 'mic_mudo'
@@ -209,7 +237,17 @@ class MeetingLibrary:
                  'recordings_count': len(audio), 'warnings': warnings, **present}
         return entry, meta, audio
 
-    def list(self):
+    def list(self, labels=None, profile_id=None):
+        profile = None
+        if profile_id:
+            from castanha.labels import AccessError, get_access_profile, meeting_allowed
+            try:
+                profile = get_access_profile(profile_id)
+            except AccessError as exc:
+                raise LibraryError(str(exc)) from exc
+        wanted_labels = {
+            str(x).strip().lower() for x in (labels or []) if isinstance(x, str) and x.strip()
+        }
         slugs = set()
         skipped = 0
         try:
@@ -228,13 +266,27 @@ class MeetingLibrary:
         except (OSError, LibraryError) as exc:
             raise LibraryError('Não foi possível carregar o histórico. Os arquivos permanecem preservados.') from exc
         meetings = [self._entry(slug)[0] for slug in slugs]
+        if profile is not None:
+            from castanha.labels import meeting_allowed
+            meetings = [m for m in meetings if meeting_allowed(m.get('labels', []), profile)]
+        if wanted_labels:
+            meetings = [m for m in meetings if wanted_labels.issubset(set(m.get('labels', [])))]
         meetings.sort(key=lambda item: (item['when'] or item['slug'], item['slug']), reverse=True)
         return {'status': 'ok', 'meetings': meetings,
                 'warnings': ([f'{skipped} entrada(s) com identificador inválido foram preservadas e não exibidas.'] if skipped else [])}
 
-    def detail(self, slug):
+    def detail(self, slug, profile_id=None):
         slug = _component(slug)
+        profile = None
+        if profile_id:
+            from castanha.labels import AccessError, get_access_profile, meeting_allowed
+            try:
+                profile = get_access_profile(profile_id)
+            except AccessError as exc:
+                raise LibraryError(str(exc)) from exc
         entry, meta, recordings = self._entry(slug)
+        if profile is not None and not meeting_allowed(entry.get('labels', []), profile):
+            raise LibraryError('Acesso negado pelo perfil configurado.')
         warnings = entry['warnings']
         silver = self._load(self.storage.silver_dir, slug + '.md', warnings=warnings, label='Resumo')
         gold = self._load(self.storage.gold_dir, slug + '.json', warnings=warnings, label='Decisões', json_data=True)

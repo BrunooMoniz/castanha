@@ -146,7 +146,17 @@ class CastanhaEngine:
             # isinstance estoura.
             if isinstance(e, TranscriptionPending):
                 return "", "pending", str(e)
-            if transcriber.__class__.__name__ == "VpsSshTranscriber":
+            if transcriber.__class__.__name__ in (
+                "VpsSshTranscriber",
+                "OpenAICompatibleTranscriber",
+                "LocalWhisperTranscriber",
+                "DeepgramTranscriber",
+            ) or str((self.config.get("transcription") or {}).get("provider") or "").lower() in (
+                "openai_compatible",
+                "local_whisper",
+                "deepgram",
+                "none",
+            ):
                 return "", "failed", str(e)
             print(f"[Castanha] Erro no transcritor primário: {e}. Tentando VPS local como fallback...", file=sys.stderr)
             host = (self.config.get("transcription", {}) or {}).get("vps_ssh_host") or "zinom-vps"
@@ -477,8 +487,9 @@ class CastanhaEngine:
         genérica em vez de alegar microfone e sistema onde só existe um canal.
         """
         from castanha.budget import BudgetManager
-        from castanha.transcription import (VpsSshTranscriber, TranscriptionPending,
-                                            provider_selection, restore_provider)
+        from castanha.transcription import (DeepgramTranscriber, LocalWhisperTranscriber,
+                                            OpenAICompatibleTranscriber, VpsSshTranscriber,
+                                            TranscriptionPending, provider_selection, restore_provider)
 
         cfg = load_config().get("transcription", {})
         revision = cfg.get("provider_revision", 0)
@@ -503,8 +514,11 @@ class CastanhaEngine:
             transcriber = None
 
             def can_use_groq(self, duration):
-                # O teto de duração continua comum; orçamento Groq não veta VPS.
-                return isinstance(self.transcriber, VpsSshTranscriber) or budget.can_use_groq(duration)
+                # O teto de duração continua comum; orçamento Groq não veta outros provedores.
+                return isinstance(
+                    self.transcriber,
+                    (VpsSshTranscriber, OpenAICompatibleTranscriber, LocalWhisperTranscriber, DeepgramTranscriber),
+                ) or budget.can_use_groq(duration)
 
         budget = BudgetManager()
         channel_budget = ChannelBudget()
@@ -537,6 +551,8 @@ class CastanhaEngine:
             model = getattr(transcriber, "model", None)
             configuration = {"effective_provider": type(transcriber).__name__,
                     "result_provider": {"GroqTranscriber": "groq", "DeepgramTranscriber": "deepgram",
+                                        "OpenAICompatibleTranscriber": "openai_compatible",
+                                        "LocalWhisperTranscriber": "local_whisper",
                                         "VpsSshTranscriber": "vps_whisper_large_v3",
                                         "MockTranscriber": "mock"}.get(type(transcriber).__name__),
                     "requested_provider": cfg.get("provider", "groq"),
@@ -651,7 +667,20 @@ class CastanhaEngine:
                     except Exception as exc:
                         from castanha.transcription import VpsSshTranscriber, TranscriptionPending
                         # Job remoto já aceito ou indisponível: próximo sync retoma.
-                        if isinstance(exc, TranscriptionPending) or transcriber.__class__.__name__ == "VpsSshTranscriber":
+                        # Provedores abertos da comunidade nunca caem silenciosamente para VPS SSH.
+                        if (isinstance(exc, TranscriptionPending)
+                                or transcriber.__class__.__name__ in (
+                                    "VpsSshTranscriber",
+                                    "OpenAICompatibleTranscriber",
+                                    "LocalWhisperTranscriber",
+                                    "DeepgramTranscriber",
+                                )
+                                or str((self.config.get("transcription") or {}).get("provider") or "").lower() in (
+                                    "openai_compatible",
+                                    "local_whisper",
+                                    "deepgram",
+                                    "none",
+                                )):
                             raise
                         host = self.config.get("transcription", {}).get("vps_ssh_host", "zinom-vps")
                         transcription = VpsSshTranscriber(host).transcribe(source, mode=mode)

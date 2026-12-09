@@ -1,0 +1,424 @@
+"""Testes de provedores plugáveis de transcrição e LLM da comunidade (100% offline/local)."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import stat
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from castanha.config import save_config
+from castanha.engine import CastanhaEngine
+from castanha.summarizer import LlmUnavailable, MeetingSummarizer, silver_frontmatter
+from castanha.transcription import (
+    DeepgramTranscriber,
+    LocalWhisperTranscriber,
+    OpenAICompatibleTranscriber,
+    TranscriptionPending,
+    get_transcriber,
+    provider_selection,
+    restore_provider,
+)
+
+
+class _IsolatedEnvMixin:
+    def _setup_isolated_env(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="castanha-comm-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        env_patch = patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.root / "home"),
+                "XDG_CONFIG_HOME": str(self.root / "cfg"),
+                "XDG_STATE_HOME": str(self.root / "state"),
+                "OPENAI_API_KEY": "",
+                "ANTHROPIC_API_KEY": "",
+                "GROQ_API_KEY": "",
+                "DEEPGRAM_API_KEY": "",
+                "CASTANHA_MOCK_TRANSCRIBER": "",
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        (self.root / "home").mkdir(parents=True, exist_ok=True)
+
+
+def _start_server(handler_cls):
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    return srv
+
+
+class TestCommunityTranscription(_IsolatedEnvMixin, unittest.TestCase):
+    def setUp(self):
+        self._setup_isolated_env()
+        self.audio = self.root / "sample.ogg"
+        self.audio.write_bytes(b"OggS" + b"\x00" * 64)
+
+    def test_openai_compatible_transcriber_with_and_without_key(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                seen.append({
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "body": body,
+                })
+                payload = json.dumps({
+                    "text": "Hello from local transcription",
+                    "segments": [{"start": 0.0, "end": 1.8, "text": "Hello from local transcription"}],
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = _start_server(Handler)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = f"http://127.0.0.1:{srv.server_port}/v1"
+
+        t_auth = OpenAICompatibleTranscriber(base, api_key="sk-test-token", model="whisper-1", language="pt")
+        res1 = t_auth.transcribe(self.audio)
+        self.assertEqual(res1.provider, "openai_compatible")
+        self.assertEqual(res1.text, "Hello from local transcription")
+        self.assertEqual(len(res1.utterances), 1)
+        self.assertEqual(seen[0]["path"], "/v1/audio/transcriptions")
+        self.assertEqual(seen[0]["auth"], "Bearer sk-test-token")
+        self.assertIn(b'name="language"\r\n\r\npt', seen[0]["body"])
+
+        # Sem api_key e já terminando em /audio/transcriptions
+        t_noauth = OpenAICompatibleTranscriber(f"{base}/audio/transcriptions", api_key="", model="local-whisper")
+        res2 = t_noauth.transcribe(self.audio)
+        self.assertEqual(res2.text, "Hello from local transcription")
+        self.assertIsNone(seen[1]["auth"])
+        self.assertEqual(seen[1]["path"], "/v1/audio/transcriptions")
+
+    def test_openai_compatible_transcriber_url_validation_and_retry(self):
+        with self.assertRaises(ValueError):
+            OpenAICompatibleTranscriber("file:///etc/passwd")
+        with self.assertRaises(ValueError):
+            OpenAICompatibleTranscriber("ftp://example.com/v1")
+
+        calls = {"n": 0}
+
+        class FlakyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0")
+                    self.end_headers()
+                    self.wfile.write(b'{"error": "rate limit"}')
+                    return
+                if calls["n"] == 2 and b"verbose_json" in body:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b'{"error": "response_format verbose_json unsupported"}')
+                    return
+                raw = json.dumps({"text": "Recovered transcript"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = _start_server(FlakyHandler)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with patch("castanha.transcription.time.sleep"):
+            res = OpenAICompatibleTranscriber(f"http://127.0.0.1:{srv.server_port}/v1").transcribe(self.audio)
+        self.assertEqual(res.text, "Recovered transcript")
+        self.assertEqual(calls["n"], 3)
+
+    def test_local_whisper_cpp_and_txt_fallback(self):
+        fake_bin = self.root / "fake-whisper-cli.sh"
+        fake_bin.write_text(
+            "#!/usr/bin/env bash\n"
+            "of=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  if [ \"$1\" = '-of' ]; then of=\"$2\"; shift 2; continue; fi\n"
+            "  shift\n"
+            "done\n"
+            "cat > \"${of}.json\" <<'JSON'\n"
+            "{\"transcription\": [{\"offsets\": {\"from\": 0, \"to\": 1500}, \"text\": \" Ola offline\"}]}\n"
+            "JSON\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[0] == "ffmpeg":
+                Path(cmd[-1]).write_bytes(b"RIFF0000WAVEfmt ")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            return real_run(cmd, *args, **kwargs)
+
+        import subprocess
+        real_run = subprocess.run
+        with patch("castanha.transcription.subprocess.run", side_effect=fake_run):
+            t = LocalWhisperTranscriber(backend="whisper_cpp", model="small", command=str(fake_bin), language="pt")
+            res = t.transcribe(self.audio)
+        self.assertEqual(res.provider, "local_whisper")
+        self.assertEqual(res.text, "Ola offline")
+        self.assertEqual(len(res.utterances), 1)
+        self.assertEqual(res.utterances[0].end, 1.5)
+
+    def test_local_whisper_faster_whisper_and_http_backends(self):
+        fake_mod = types.ModuleType("faster_whisper")
+
+        class FakeModel:
+            def __init__(self, model_name, device="cpu", compute_type="int8"):
+                self.model_name = model_name
+
+            def transcribe(self, path, language=None):
+                segs = [types.SimpleNamespace(text=" Fast local text ", start=0.2, end=2.4)]
+                return iter(segs), types.SimpleNamespace(language=language or "en")
+
+        fake_mod.WhisperModel = FakeModel
+        with patch.dict(sys.modules, {"faster_whisper": fake_mod}):
+            res = LocalWhisperTranscriber(backend="faster_whisper", model="tiny", language="en").transcribe(self.audio)
+        self.assertEqual(res.provider, "local_whisper")
+        self.assertEqual(res.text, "Fast local text")
+        self.assertEqual(res.utterances[0].start, 0.2)
+
+        # Sem pacote instalado: erro claro
+        with patch.dict(sys.modules, {"faster_whisper": None}):
+            with self.assertRaises(RuntimeError) as ctx:
+                LocalWhisperTranscriber(backend="faster_whisper", model="tiny").transcribe(self.audio)
+            self.assertIn("faster-whisper", str(ctx.exception))
+
+        # Backend http delega para OpenAI-compatible sem chave
+        class HttpHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                raw = json.dumps({"text": "From local http whisper"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = _start_server(HttpHandler)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        res_http = LocalWhisperTranscriber(
+            backend="http",
+            model="small",
+            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+        ).transcribe(self.audio)
+        self.assertEqual(res_http.provider, "local_whisper")
+        self.assertEqual(res_http.text, "From local http whisper")
+
+    def test_factory_selection_restore_and_no_secret_persistence(self):
+        # provider == none -> TranscriptionPending
+        save_config({"transcription": {"provider": "none"}})
+        with self.assertRaises(TranscriptionPending):
+            get_transcriber()
+
+        # deepgram
+        save_config({"transcription": {"provider": "deepgram", "deepgram_api_key": "dg-secret-key", "deepgram_model": "nova-2"}})
+        dg = get_transcriber()
+        self.assertIsInstance(dg, DeepgramTranscriber)
+        sel_dg = provider_selection(dg, {"provider_revision": 0})
+        self.assertEqual(sel_dg["selected_provider"], "deepgram")
+        self.assertNotIn("dg-secret-key", json.dumps(sel_dg))
+        restored_dg = restore_provider(sel_dg)
+        self.assertIsInstance(restored_dg, DeepgramTranscriber)
+        self.assertEqual(restored_dg.api_key, "dg-secret-key")
+
+        # openai_compatible
+        save_config({
+            "transcription": {
+                "provider": "openai_compatible",
+                "openai_base_url": "http://127.0.0.1:9999/v1",
+                "openai_api_key": "sk-never-persist",
+                "openai_model": "whisper-1",
+                "language": "pt",
+            }
+        })
+        oa = get_transcriber()
+        self.assertIsInstance(oa, OpenAICompatibleTranscriber)
+        sel_oa = provider_selection(oa, {"provider_revision": 0})
+        self.assertEqual(sel_oa["selected_provider"], "openai_compatible")
+        self.assertNotIn("sk-never-persist", json.dumps(sel_oa))
+        restored_oa = restore_provider(sel_oa)
+        self.assertIsInstance(restored_oa, OpenAICompatibleTranscriber)
+        self.assertEqual(restored_oa.api_key, "sk-never-persist")
+
+        # local_whisper
+        save_config({
+            "transcription": {
+                "provider": "local_whisper",
+                "local_backend": "whisper_cpp",
+                "local_model": "small",
+            }
+        })
+        lw = get_transcriber()
+        self.assertIsInstance(lw, LocalWhisperTranscriber)
+        sel_lw = provider_selection(lw, {"provider_revision": 0})
+        self.assertEqual(sel_lw["selected_provider"], "local_whisper")
+        self.assertIsInstance(restore_provider(sel_lw), LocalWhisperTranscriber)
+
+    def test_engine_does_not_fallback_to_vps_ssh_for_community_providers(self):
+        save_config({
+            "transcription": {
+                "provider": "openai_compatible",
+                "openai_base_url": "http://127.0.0.1:9/v1",
+                "openai_model": "whisper-1",
+            }
+        })
+        engine = CastanhaEngine()
+        with patch("castanha.transcription.OpenAICompatibleTranscriber.transcribe", side_effect=RuntimeError("boom")), \
+             patch("castanha.transcription.VpsSshTranscriber.transcribe", side_effect=AssertionError("VPS fallback forbidden")):
+            text, prov, err = engine._transcribe_with_fallback(self.audio, "dual", 30.0)
+        self.assertEqual(text, "")
+        self.assertEqual(prov, "failed")
+        self.assertIn("boom", err)
+
+
+class TestCommunitySummarizer(_IsolatedEnvMixin, unittest.TestCase):
+    def setUp(self):
+        self._setup_isolated_env()
+
+    def test_openai_compatible_llm_with_json_mode_fallback(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
+                if "response_format" in body:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b'{"error": "response_format unsupported"}')
+                    return
+                content = (
+                    '{"facts": [], "decisions": ["Adopt local models"], "action_items": [], "people_notes": []}'
+                    if len(seen) >= 2 else "# Demo\n\n## 📌 Resumo Executivo\nResumo local."
+                )
+                raw = json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = _start_server(Handler)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        save_config({
+            "llm": {
+                "provider": "openai_compatible",
+                "openai_base_url": f"http://127.0.0.1:{srv.server_port}/v1",
+                "openai_api_key": "",
+                "openai_model": "llama3.2",
+            }
+        })
+        s = MeetingSummarizer()
+        silver = s.generate_silver({"title": "Demo", "recorded_at": "2026-01-01T10:00:00", "labels": ["team"]}, "Ola mundo")
+        self.assertEqual(s.last_provider, "openai_compatible:llama3.2")
+        self.assertIn("Resumo local.", silver)
+        self.assertIn('labels:\n  - "team"\n', silver)
+        self.assertIsNone(seen[0]["auth"])
+
+        gold = s.generate_gold({"title": "Demo", "recorded_at": "2026-01-01T10:00:00"}, silver, "Ola mundo")
+        self.assertEqual(gold["decisions"], ["Adopt local models"])
+        self.assertIn("response_format", seen[1]["body"])
+        self.assertNotIn("response_format", seen[2]["body"])
+
+    def test_anthropic_llm_headers_and_content_blocks(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen.append({
+                    "path": self.path,
+                    "api_key": self.headers.get("x-api-key"),
+                    "version": self.headers.get("anthropic-version"),
+                    "body": body,
+                })
+                raw = json.dumps({
+                    "content": [
+                        {"type": "text", "text": "# Sync\n\n"},
+                        {"type": "text", "text": "## 📌 Resumo Executivo\nDecisao clara."},
+                    ]
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = _start_server(Handler)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        save_config({
+            "llm": {
+                "provider": "anthropic",
+                "anthropic_base_url": f"http://127.0.0.1:{srv.server_port}",
+                "anthropic_api_key": "sk-ant-demo",
+                "anthropic_model": "claude-sonnet-4-20250514",
+            }
+        })
+        s = MeetingSummarizer()
+        out = s.generate_silver({"title": "Sync", "recorded_at": "2026-01-01T10:00:00"}, "Texto da reuniao")
+        self.assertEqual(s.last_provider, "anthropic:claude-sonnet-4-20250514")
+        self.assertIn("Decisao clara.", out)
+        self.assertEqual(seen[0]["path"], "/v1/messages")
+        self.assertEqual(seen[0]["api_key"], "sk-ant-demo")
+        self.assertEqual(seen[0]["version"], "2023-06-01")
+
+    def test_llm_provider_none_generates_clean_silver_without_error(self):
+        save_config({"llm": {"provider": "none"}})
+        s = MeetingSummarizer()
+        self.assertFalse(s._requires_summary())
+        silver = s.generate_silver({"title": "Notas", "recorded_at": "2026-01-01T10:00:00"}, "Fala preservada.")
+        self.assertIn("Fala preservada.", silver)
+        gold = s.generate_gold({"title": "Notas", "recorded_at": "2026-01-01T10:00:00"}, silver, "Fala preservada.")
+        self.assertEqual(gold, {"facts": [], "decisions": [], "action_items": [], "people_notes": []})
+
+    def test_silver_frontmatter_labels_optional(self):
+        without = silver_frontmatter({"title": "Sem Label", "recorded_at": "2026-01-01"})
+        self.assertNotIn("labels:", without)
+        with_lbl = silver_frontmatter({"title": "Com Label", "recorded_at": "2026-01-01", "labels": ["alpha", "beta"]})
+        self.assertIn('labels:\n  - "alpha"\n  - "beta"\n', with_lbl)
+
+
+if __name__ == "__main__":
+    unittest.main()

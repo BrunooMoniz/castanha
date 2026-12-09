@@ -544,9 +544,34 @@ class MeetingStorage:
                              can_retry=False, retry_stage="")
         return projected
 
-    def list_recent_meetings(self, limit: int = 10) -> List[Dict[str, Any]]:
+    def _meeting_labels(self, meta: Dict[str, Any], silver_file: Path) -> List[str]:
+        raw = meta.get("labels")
+        if isinstance(raw, list):
+            return sorted({str(x).strip().lower() for x in raw if isinstance(x, str) and x.strip()})
+        if silver_file.exists():
+            try:
+                from castanha.labels import parse_frontmatter_labels
+                with open(silver_file, "r", encoding="utf-8", errors="replace") as handle:
+                    return parse_frontmatter_labels(handle.read(16384))
+            except OSError:
+                return []
+        return []
+
+    def list_recent_meetings(
+        self,
+        limit: int = 10,
+        labels: Optional[List[str]] = None,
+        profile_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """As últimas reuniões, com metadados detalhados, participantes, transcrição e gravações."""
         results = []
+        profile = None
+        if profile_id:
+            from castanha.labels import get_access_profile, meeting_allowed
+            profile = get_access_profile(profile_id)
+        wanted_labels = {
+            str(x).strip().lower() for x in (labels or []) if isinstance(x, str) and x.strip()
+        }
         slugs = set()
         if self.silver_dir.exists():
             for f in self.silver_dir.glob("*.md"):
@@ -570,9 +595,16 @@ class MeetingStorage:
 
         sorted_slugs = sorted(slugs, key=_get_mtime, reverse=True)
 
-        for slug in sorted_slugs[:limit]:
+        for slug in sorted_slugs:
+            if len(results) >= limit:
+                break
             meta = self._read_bronze_metadata(slug)
             silver_file = self.silver_dir / f"{slug}.md"
+            meeting_labels = self._meeting_labels(meta, silver_file)
+            if profile is not None and not meeting_allowed(meeting_labels, profile):
+                continue
+            if wanted_labels and not wanted_labels.issubset(set(meeting_labels)):
+                continue
             transcript_file = self.bronze_dir / slug / "transcript_raw.txt"
             has_transcript = transcript_file.exists() and transcript_file.stat().st_size > 0
             gold_file = self.gold_dir / f"{slug}.json"
@@ -618,6 +650,7 @@ class MeetingStorage:
                 "summary_status": meta.get("summary_status") or "",
                 "summary_error": meta.get("summary_error") or "",
                 "attendees": attendees,
+                "labels": meeting_labels,
                 "recordings": recordings,
                 "recordings_count": len(recordings),
                 "has_audio": len(recordings) > 0,
@@ -651,6 +684,7 @@ class MeetingStorage:
         provider = meta.get("transcription_provider") or ""
         error = meta.get("transcription_error") or ""
         can_retry = _pode_reprocessar(recordings, has_transcript, meta)
+        meeting_labels = self._meeting_labels(meta, silver_file)
 
         return self._project_exclusion_read(slug, {
             "slug": slug,
@@ -678,6 +712,7 @@ class MeetingStorage:
             **_processing_projection(meta, has_transcript, can_retry),
             **_exclusion_projection(meta),
             "attendees": attendees,
+            "labels": meeting_labels,
             "recordings": recordings,
             "recordings_count": len(recordings),
             "has_audio": len(recordings) > 0,

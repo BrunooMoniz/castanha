@@ -135,10 +135,12 @@ def cmd_toggle(args):
         cmd_start(args)
 
 def cmd_status(args):
+    from castanha.settings import setup_summary
     state_mgr = StateManager()
     state = MeetingStorage().status_projection(state_mgr.read())
     if args.json:
-        print(json.dumps(state, indent=2, ensure_ascii=False))
+        out = {**state, "setup": setup_summary()}
+        print(json.dumps(out, indent=2, ensure_ascii=False))
         return
 
     status = state.get("status", "idle")
@@ -163,13 +165,126 @@ def cmd_library(args):
     from castanha.library import LibraryError, MeetingLibrary
     try:
         library = MeetingLibrary()
-        result = library.detail(args.slug) if args.slug else library.list()
+        if args.slug:
+            result = library.detail(args.slug, profile_id=getattr(args, "profile", None))
+        else:
+            result = library.list(
+                labels=getattr(args, "label", None),
+                profile_id=getattr(args, "profile", None),
+            )
     except (LibraryError, OSError) as exc:
         result = {"status": "error", "error": str(exc) if isinstance(exc, LibraryError)
                   else "Não foi possível ler a biblioteca local."}
         print(json.dumps(result, ensure_ascii=False))
         sys.exit(1)
     print(json.dumps(result, ensure_ascii=False))
+
+
+def _read_stdin_json(max_bytes: int = 256 * 1024):
+    raw = sys.stdin.buffer.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"Entrada excede o limite de {max_bytes} bytes.")
+    text = raw.decode("utf-8")
+    if not text.strip():
+        raise ValueError("Entrada JSON vazia no stdin.")
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("Entrada JSON deve ser um objeto.")
+    return data
+
+
+def cmd_settings(args):
+    from castanha.settings import SettingsError, get_settings, save_settings, test_connection
+    try:
+        if args.settings_cmd == "get":
+            result = get_settings()
+        elif args.settings_cmd == "save":
+            payload = _read_stdin_json()
+            result = save_settings(payload)
+        else:
+            payload = _read_stdin_json()
+            result = test_connection(payload)
+    except (SettingsError, ValueError, OSError) as exc:
+        result = {"status": "error", "ok": False, "message": str(exc)}
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        if args.settings_cmd == "test":
+            print(result.get("message") or result["status"])
+        else:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+    if result.get("status") != "ok" or (args.settings_cmd == "test" and not result.get("ok")):
+        sys.exit(1)
+
+
+def cmd_labels(args):
+    from castanha.labels import (
+        LABEL_COLORS,
+        LabelError,
+        add_meeting_label,
+        create_label,
+        delete_label,
+        list_labels,
+        remove_meeting_label,
+        rename_label,
+        set_meeting_labels,
+    )
+    try:
+        cmd = args.labels_cmd
+        if cmd == "list":
+            result = {"status": "ok", "labels": list_labels(), "colors": list(LABEL_COLORS)}
+        elif cmd == "create":
+            result = {"status": "ok", "label": create_label(args.name, color=args.color)}
+        elif cmd == "rename":
+            result = {"status": "ok", "label": rename_label(args.id, name=args.name, color=args.color)}
+        elif cmd == "delete":
+            result = delete_label(args.id)
+        elif cmd == "set":
+            result = {"status": "ok", "slug": args.slug, "labels": set_meeting_labels(args.slug, args.label_ids)}
+        elif cmd == "add":
+            result = {"status": "ok", "slug": args.slug, "labels": add_meeting_label(args.slug, args.label_id)}
+        else:
+            result = {"status": "ok", "slug": args.slug, "labels": remove_meeting_label(args.slug, args.label_id)}
+    except (LabelError, ValueError, OSError) as exc:
+        result = {"status": "error", "message": str(exc)}
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    if result.get("status") != "ok":
+        sys.exit(1)
+
+
+def cmd_access(args):
+    from castanha.labels import (
+        AccessError,
+        check_access_profile,
+        delete_access_profile,
+        export_access_profile,
+        list_access_profiles,
+        save_access_profile,
+    )
+    try:
+        cmd = args.access_cmd
+        if cmd == "list":
+            result = {"status": "ok", "profiles": list_access_profiles()}
+        elif cmd == "save":
+            payload = _read_stdin_json()
+            result = {"status": "ok", "profile": save_access_profile(payload)}
+        elif cmd == "delete":
+            result = delete_access_profile(args.id)
+        elif cmd == "check":
+            result = check_access_profile(args.id)
+        else:
+            result = export_access_profile(args.id, target_dir=getattr(args, "dir", None))
+    except (AccessError, ValueError, OSError) as exc:
+        result = {"status": "error", "message": str(exc)}
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    if result.get("status") != "ok":
+        sys.exit(1)
 
 
 def cmd_agents(args):
@@ -225,11 +340,36 @@ def cmd_config(args):
 def cmd_notes(args):
     storage = MeetingStorage()
     slug = getattr(args, "slug", None)
+    profile_id = getattr(args, "profile", None)
+    filter_labels = getattr(args, "label", None)
     if slug:
+        profile = None
+        if profile_id:
+            from castanha.labels import AccessError, get_access_profile, meeting_allowed
+            try:
+                profile = get_access_profile(profile_id)
+            except AccessError as exc:
+                if getattr(args, "json", False):
+                    print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+                else:
+                    print(str(exc), file=sys.stderr)
+                sys.exit(1)
         meeting = storage.get_meeting(slug)
         if not meeting:
-            print(t("cli.notes.not_found", slug=slug))
+            if getattr(args, "json", False):
+                print(json.dumps({"status": "error", "error": t("cli.notes.not_found", slug=slug)}, ensure_ascii=False))
+            else:
+                print(t("cli.notes.not_found", slug=slug))
             sys.exit(1)
+        if profile is not None:
+            from castanha.labels import meeting_allowed
+            if not meeting_allowed(meeting.get("labels", []), profile):
+                msg = "Acesso negado pelo perfil configurado."
+                if getattr(args, "json", False):
+                    print(json.dumps({"status": "error", "error": msg}, ensure_ascii=False))
+                else:
+                    print(msg, file=sys.stderr)
+                sys.exit(1)
         if getattr(args, "json", False):
             print(json.dumps(meeting, indent=2, ensure_ascii=False))
             return
@@ -257,7 +397,14 @@ def cmd_notes(args):
             print(t("cli.notes.gold_path", path=meeting["gold_path"]))
         return
 
-    notes = storage.list_recent_meetings(limit=args.limit)
+    try:
+        notes = storage.list_recent_meetings(limit=args.limit, labels=filter_labels, profile_id=profile_id)
+    except ValueError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(str(exc), file=sys.stderr)
+        sys.exit(1)
 
     if args.json:
         # É por aqui que o painel do Omarchy lista as últimas reuniões.
@@ -848,12 +995,80 @@ def main():
     p_notes.add_argument("--open", action="store_true", help=t("cli.help.notes_open"))
     p_notes.add_argument("--json", action="store_true", help=t("cli.help.notes_json"))
     p_notes.add_argument("--limit", type=int, default=10, help=t("cli.help.notes_limit"))
+    p_notes.add_argument("--label", action="append", default=None, help="Filtrar por label (repetível)")
+    p_notes.add_argument("--profile", default=None, help="Aplicar perfil de controle de acesso")
     p_notes.set_defaults(func=cmd_notes)
 
     p_library = subparsers.add_parser("library", help="Biblioteca local de reuniões")
     p_library.add_argument("slug", nargs="?", default=None)
+    p_library.add_argument("--label", action="append", default=None, help="Filtrar por label (repetível)")
+    p_library.add_argument("--profile", default=None, help="Aplicar perfil de controle de acesso")
     p_library.add_argument("--json", action="store_true", help="Resposta estruturada")
     p_library.set_defaults(func=cmd_library)
+
+    # Settings
+    p_settings = subparsers.add_parser("settings", help="Configurações de modelos, chaves e integrações")
+    settings_sub = p_settings.add_subparsers(dest="settings_cmd", required=True)
+    p_set_get = settings_sub.add_parser("get", help="Ler configurações atuais (segredos mascarados)")
+    p_set_get.add_argument("--json", action="store_true", help="Resposta estruturada")
+    p_set_save = settings_sub.add_parser("save", help="Salvar configurações a partir de JSON no stdin")
+    p_set_save.add_argument("--stdin", action="store_true", required=True, help="Ler payload JSON do stdin")
+    p_set_save.add_argument("--json", action="store_true", help="Resposta estruturada")
+    p_set_test = settings_sub.add_parser("test", help="Testar conexão de transcrição ou LLM via JSON no stdin")
+    p_set_test.add_argument("--stdin", action="store_true", required=True, help="Ler payload JSON do stdin")
+    p_set_test.add_argument("--json", action="store_true", help="Resposta estruturada")
+    p_settings.set_defaults(func=cmd_settings)
+
+    # Labels
+    p_labels = subparsers.add_parser("labels", help="Gerenciar labels livres e etiquetas das reuniões")
+    labels_sub = p_labels.add_subparsers(dest="labels_cmd", required=True)
+    p_lbl_list = labels_sub.add_parser("list", help="Listar catálogo de labels")
+    p_lbl_list.add_argument("--json", action="store_true")
+    p_lbl_create = labels_sub.add_parser("create", help="Criar uma nova label")
+    p_lbl_create.add_argument("name")
+    p_lbl_create.add_argument("--color", default="accent")
+    p_lbl_create.add_argument("--json", action="store_true")
+    p_lbl_rename = labels_sub.add_parser("rename", help="Renomear ou trocar a cor de uma label")
+    p_lbl_rename.add_argument("id")
+    p_lbl_rename.add_argument("--name", default=None)
+    p_lbl_rename.add_argument("--color", default=None)
+    p_lbl_rename.add_argument("--json", action="store_true")
+    p_lbl_delete = labels_sub.add_parser("delete", help="Excluir uma label do catálogo, perfis e reuniões")
+    p_lbl_delete.add_argument("id")
+    p_lbl_delete.add_argument("--json", action="store_true")
+    p_lbl_set = labels_sub.add_parser("set", help="Definir a lista completa de labels de uma reunião")
+    p_lbl_set.add_argument("slug")
+    p_lbl_set.add_argument("label_ids", nargs="*")
+    p_lbl_set.add_argument("--json", action="store_true")
+    p_lbl_add = labels_sub.add_parser("add", help="Adicionar uma label a uma reunião")
+    p_lbl_add.add_argument("slug")
+    p_lbl_add.add_argument("label_id")
+    p_lbl_add.add_argument("--json", action="store_true")
+    p_lbl_remove = labels_sub.add_parser("remove", help="Remover uma label de uma reunião")
+    p_lbl_remove.add_argument("slug")
+    p_lbl_remove.add_argument("label_id")
+    p_lbl_remove.add_argument("--json", action="store_true")
+    p_labels.set_defaults(func=cmd_labels)
+
+    # Access profiles
+    p_access = subparsers.add_parser("access", help="Perfis de controle de acesso baseados em labels")
+    access_sub = p_access.add_subparsers(dest="access_cmd", required=True)
+    p_acc_list = access_sub.add_parser("list", help="Listar perfis de acesso")
+    p_acc_list.add_argument("--json", action="store_true")
+    p_acc_save = access_sub.add_parser("save", help="Criar ou atualizar perfil de acesso via JSON no stdin")
+    p_acc_save.add_argument("--stdin", action="store_true", required=True)
+    p_acc_save.add_argument("--json", action="store_true")
+    p_acc_del = access_sub.add_parser("delete", help="Excluir perfil de acesso")
+    p_acc_del.add_argument("id")
+    p_acc_del.add_argument("--json", action="store_true")
+    p_acc_check = access_sub.add_parser("check", help="Simular quais reuniões um perfil enxerga")
+    p_acc_check.add_argument("id")
+    p_acc_check.add_argument("--json", action="store_true")
+    p_acc_export = access_sub.add_parser("export", help="Exportar somente notas autorizadas pelo perfil")
+    p_acc_export.add_argument("id")
+    p_acc_export.add_argument("--dir", default=None)
+    p_acc_export.add_argument("--json", action="store_true")
+    p_access.set_defaults(func=cmd_access)
 
     p_agents = subparsers.add_parser("agents", help="Agentes que recebem notas de reunião (config `agents`)")
     agents_sub = p_agents.add_subparsers(dest="agents_cmd", required=True)

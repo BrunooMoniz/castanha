@@ -11,6 +11,7 @@ import tempfile
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from typing import Any, Dict, List, Optional
@@ -18,6 +19,32 @@ from castanha.config import get_state_dir, load_config
 from castanha.annotations import MANUAL_GUIDANCE
 from castanha.secure_io import (MAX_HTTP_ERROR_BYTES, read_bounded, read_json_bounded,
                                ensure_private_dir, read_private_json, write_private_json)
+
+
+def _validate_llm_http_url(url: str, label: str = "URL de LLM") -> str:
+    if not isinstance(url, str):
+        raise LlmUnavailable(f"{label} inválida: use http:// ou https://")
+    clean = url.strip()
+    if not clean or any(c in clean for c in "\r\n\x00"):
+        raise LlmUnavailable(f"{label} inválida: use http:// ou https://")
+    parsed = urllib.parse.urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise LlmUnavailable(f"{label} inválida: use http:// ou https://")
+    return clean.rstrip("/")
+
+
+def _is_official_openai_url(url: str) -> bool:
+    try:
+        return (urllib.parse.urlparse(url).hostname or "").lower() == "api.openai.com"
+    except ValueError:
+        return False
+
+
+def _is_official_anthropic_url(url: str) -> bool:
+    try:
+        return (urllib.parse.urlparse(url).hostname or "").lower() == "api.anthropic.com"
+    except ValueError:
+        return False
 
 # O plano gratuito da Groq dá 8.000 tokens por MINUTO para o modelo de notas.
 # Uma reunião de 2h13 (05/09/2026) tem 23.454 tokens de transcrição: a chamada
@@ -75,6 +102,13 @@ attendees:
                             f'      speech: "{"meet_audio_level" if spoke else "not_observed"}"\n'
                             f'      utterances: {int(person.get("utterances", 0))}\n')
     frontmatter += f'audio_status: "{metadata.get("audio_status", "ok")}"\n'
+    raw_labels = metadata.get("labels")
+    if isinstance(raw_labels, list):
+        clean_labels = [str(lbl).strip() for lbl in raw_labels if isinstance(lbl, str) and lbl.strip()]
+        if clean_labels:
+            frontmatter += "labels:\n"
+            for lbl in clean_labels:
+                frontmatter += f"  - {json.dumps(lbl, ensure_ascii=False)}\n"
     frontmatter += "tags:\n  - meeting\n  - castanha\n  - silver\n---\n\n"
     return frontmatter
 
@@ -692,6 +726,16 @@ class MeetingSummarizer:
         self.provider = llm_cfg.get("provider", "groq")
         self.api_key = llm_cfg.get("api_key") or os.environ.get("GROQ_API_KEY", "")
         self.model = llm_cfg.get("model", "openai/gpt-oss-120b")
+        self.openai_base_url = str(llm_cfg.get("openai_base_url") or "https://api.openai.com/v1").strip()
+        self.openai_api_key = str(llm_cfg.get("openai_api_key") or "")
+        if not self.openai_api_key and _is_official_openai_url(self.openai_base_url):
+            self.openai_api_key = os.environ.get("OPENAI_API_KEY", "")
+        self.openai_model = str(llm_cfg.get("openai_model") or "gpt-4o-mini").strip() or "gpt-4o-mini"
+        self.anthropic_base_url = str(llm_cfg.get("anthropic_base_url") or "https://api.anthropic.com").strip()
+        self.anthropic_api_key = str(llm_cfg.get("anthropic_api_key") or "")
+        if not self.anthropic_api_key and _is_official_anthropic_url(self.anthropic_base_url):
+            self.anthropic_api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+        self.anthropic_model = str(llm_cfg.get("anthropic_model") or "claude-sonnet-4-20250514").strip() or "claude-sonnet-4-20250514"
         self.fallback_provider = llm_cfg.get("fallback_provider") or ""
         self.hermes = HermesSshLlm(llm_cfg.get("hermes_ssh_host", ""), llm_cfg.get("hermes_models", []),
                                    reasoning=llm_cfg.get("hermes_reasoning", "medium"),
@@ -738,13 +782,157 @@ class MeetingSummarizer:
                 return self._call_groq(system_prompt, user_prompt, json_mode)
             self.last_provider = f"{remoto.engine}:{remoto.last_model}"
             return answer
-        if self._provider_in_use() != "groq":
+        prov = self._provider_in_use()
+        if prov == "none":
+            return ""
+        if prov == "openai_compatible":
+            return self._call_openai_compatible(system_prompt, user_prompt, json_mode)
+        if prov == "anthropic":
+            return self._call_anthropic(system_prompt, user_prompt, json_mode)
+        if prov != "groq":
             # Outro provedor configurado nunca vai parar na Groq por engano.
             raise LlmUnavailable(f"provedor de LLM '{self.provider}' não suportado; "
-                                 "só 'hermes_ssh', 'openclaw_ssh' e 'groq'")
+                                 "use 'openai_compatible', 'anthropic', 'groq', 'none', 'hermes_ssh' ou 'openclaw_ssh'")
         if not self.api_key:
             return ""
         return self._call_groq(system_prompt, user_prompt, json_mode)
+
+    def _call_openai_compatible(self, system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
+        base_url = _validate_llm_http_url(self.openai_base_url, "URL OpenAI-compatible")
+        url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+        if not self.openai_api_key and _is_official_openai_url(base_url):
+            raise LlmUnavailable("Chave da OpenAI não configurada")
+
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "Castanha/0.2.0",
+        }
+        if self.openai_api_key:
+            headers["Authorization"] = f"Bearer {self.openai_api_key}"
+
+        def _build_req(use_json_mode: bool) -> urllib.request.Request:
+            payload: Dict[str, Any] = {
+                "model": self.openai_model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.2,
+            }
+            if use_json_mode:
+                payload["response_format"] = {"type": "json_object"}
+            return urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+
+        use_json_mode = bool(json_mode)
+        retried_without_json_mode = False
+        ultimo: Any = None
+        for tentativa in range(1, LLM_ATTEMPTS + 1):
+            espera = float(2 ** tentativa)
+            try:
+                with urllib.request.urlopen(_build_req(use_json_mode), timeout=180) as resp:
+                    res = read_json_bounded(resp)
+                    choice = res["choices"][0]
+                    content = choice["message"]["content"]
+                    if isinstance(content, list):
+                        content = "".join(
+                            part.get("text", "") for part in content
+                            if isinstance(part, dict) and isinstance(part.get("text"), str)
+                        )
+                    self.last_provider = f"openai_compatible:{self.openai_model}"
+                    return content if isinstance(content, str) else ""
+            except urllib.error.HTTPError as e:
+                corpo = ""
+                try:
+                    corpo = read_bounded(e, max_bytes=MAX_HTTP_ERROR_BYTES).decode("utf-8", "replace")
+                except Exception:
+                    pass
+                if e.code == 400 and use_json_mode and not retried_without_json_mode:
+                    use_json_mode = False
+                    retried_without_json_mode = True
+                    continue
+                if e.code == 413:
+                    raise LlmTooLarge(detail=corpo[:200])
+                if e.code in (401, 403):
+                    raise LlmUnavailable(f"chave do provedor OpenAI-compatible recusada (HTTP {e.code})")
+                if e.code in (408, 429) or e.code >= 500:
+                    ultimo = f"provedor OpenAI-compatible HTTP {e.code}"
+                    ra = e.headers.get("Retry-After") if e.headers else None
+                    try:
+                        espera = float(ra) if ra else espera
+                    except ValueError:
+                        pass
+                else:
+                    raise LlmUnavailable(f"erro HTTP {e.code} no provedor OpenAI-compatible")
+            except OSError as e:
+                ultimo = f"sem rede para provedor OpenAI-compatible ({e.__class__.__name__})"
+            except (KeyError, IndexError, ValueError, TypeError) as e:
+                raise LlmInvalidResponse(f"Resposta inesperada do provedor OpenAI-compatible: {e}") from e
+            if tentativa < LLM_ATTEMPTS:
+                time.sleep(min(espera, LLM_MAX_WAIT_SEC))
+        raise LlmUnavailable(f"{ultimo}, {LLM_ATTEMPTS} tentativas")
+
+    def _call_anthropic(self, system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
+        base_url = _validate_llm_http_url(self.anthropic_base_url, "URL Anthropic")
+        if not self.anthropic_api_key:
+            raise LlmUnavailable("Chave da Anthropic não configurada")
+        url = base_url if base_url.endswith("/v1/messages") else f"{base_url}/v1/messages"
+        sys_text = system_prompt
+        if json_mode and HERMES_JSON_INSTRUCTION not in sys_text:
+            sys_text = f"{sys_text}\n\n{HERMES_JSON_INSTRUCTION}"
+        payload = {
+            "model": self.anthropic_model,
+            "max_tokens": 4096,
+            "system": sys_text,
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+        headers = {
+            "x-api-key": self.anthropic_api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+            "User-Agent": "Castanha/0.2.0",
+        }
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        ultimo: Any = None
+        for tentativa in range(1, LLM_ATTEMPTS + 1):
+            espera = float(2 ** tentativa)
+            try:
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    res = read_json_bounded(resp)
+                    blocks = res.get("content")
+                    if not isinstance(blocks, list):
+                        raise LlmInvalidResponse("Resposta da Anthropic sem blocos de conteúdo")
+                    text = "".join(
+                        b.get("text", "") for b in blocks
+                        if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+                    )
+                    self.last_provider = f"anthropic:{self.anthropic_model}"
+                    return text
+            except urllib.error.HTTPError as e:
+                corpo = ""
+                try:
+                    corpo = read_bounded(e, max_bytes=MAX_HTTP_ERROR_BYTES).decode("utf-8", "replace")
+                except Exception:
+                    pass
+                if e.code == 413:
+                    raise LlmTooLarge(detail=corpo[:200])
+                if e.code in (401, 403):
+                    raise LlmUnavailable(f"chave da Anthropic recusada (HTTP {e.code})")
+                if e.code in (408, 429, 529) or e.code >= 500:
+                    ultimo = f"Anthropic HTTP {e.code}"
+                    ra = e.headers.get("Retry-After") if e.headers else None
+                    try:
+                        espera = float(ra) if ra else espera
+                    except ValueError:
+                        pass
+                else:
+                    raise LlmUnavailable(f"erro HTTP {e.code} na Anthropic")
+            except OSError as e:
+                ultimo = f"sem rede para Anthropic ({e.__class__.__name__})"
+            except (KeyError, IndexError, ValueError, TypeError) as e:
+                raise LlmInvalidResponse(f"Resposta inesperada da Anthropic: {e}") from e
+            if tentativa < LLM_ATTEMPTS:
+                time.sleep(min(espera, LLM_MAX_WAIT_SEC))
+        raise LlmUnavailable(f"{ultimo}, {LLM_ATTEMPTS} tentativas")
 
     def _call_groq(self, system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
         input_chars = len(system_prompt) + len(user_prompt)
@@ -883,6 +1071,8 @@ class MeetingSummarizer:
 
     # ------------------------------------------------------------ partes
     def _requires_summary(self):
+        if self.provider == "none":
+            return False
         return self.provider != "groq" or bool(self.api_key)
 
     def _tamanho_da_parte(self, texto: str, erro: LlmTooLarge) -> int:

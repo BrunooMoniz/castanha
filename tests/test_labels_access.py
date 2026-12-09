@@ -1,0 +1,332 @@
+"""Testes de labels livres, frontmatter Silver, perfis de acesso e exportação segura."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from castanha.config import save_config
+from castanha.labels import (
+    AccessError,
+    EXPORT_MANIFEST,
+    LabelError,
+    add_meeting_label,
+    check_access_profile,
+    create_label,
+    delete_access_profile,
+    delete_label,
+    export_access_profile,
+    get_meeting_labels,
+    list_access_profiles,
+    list_labels,
+    meeting_allowed,
+    remove_meeting_label,
+    rename_label,
+    save_access_profile,
+    set_meeting_labels,
+)
+from castanha.library import LibraryError, MeetingLibrary
+from castanha.storage import MeetingStorage
+
+REPO = Path(__file__).resolve().parents[1]
+CLI = REPO / "bin" / "castanha"
+
+
+class TestLabelsAndAccess(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="castanha-labels-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.notes_base = self.root / "notes"
+        self.env_map = {
+            "HOME": str(self.root / "home"),
+            "XDG_CONFIG_HOME": str(self.root / "cfg"),
+            "XDG_STATE_HOME": str(self.root / "state"),
+        }
+        (self.root / "home").mkdir(parents=True, exist_ok=True)
+        p = patch.dict(os.environ, self.env_map)
+        p.start()
+        self.addCleanup(p.stop)
+
+        save_config({
+            "storage": {
+                "base_dir": str(self.notes_base),
+                "bronze_dir": str(self.notes_base / "bronze"),
+                "silver_dir": str(self.notes_base / "silver"),
+                "gold_dir": str(self.notes_base / "gold"),
+            },
+            "transcription": {"provider": "none"},
+            "llm": {"provider": "none"},
+            "zinom": {"enabled": False},
+        })
+        self.storage = MeetingStorage()
+        self._seed_meeting("2026-01-10_1000_client-call", "Client Call", "Corpo exato do cliente.\n\n- Item 1\n")
+        self._seed_meeting("2026-01-11_1100_private-1on1", "Private 1on1", "Conversa privada.\n")
+        self._seed_meeting("2026-01-12_1200_unlabeled-sync", "Unlabeled Sync", "Sem etiquetas.\n")
+
+    def _seed_meeting(self, slug: str, title: str, body: str):
+        bdir = self.storage.bronze_dir / slug
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / "metadata.json").write_text(
+            json.dumps({
+                "slug": slug,
+                "title": title,
+                "recorded_at": "2026-01-10T10:00:00",
+                "mode": "dual",
+                "audio_status": "ok",
+                "recordings": [],
+                "zinom": {"status": "disabled"},
+            }, indent=2),
+            encoding="utf-8",
+        )
+        silver = (
+            f'---\n'
+            f'title: {json.dumps(title)}\n'
+            f'date: "2026-01-10T10:00:00"\n'
+            f'duration_seconds: 60\n'
+            f'mode: "dual"\n'
+            f'audio_status: "ok"\n'
+            f'tags:\n'
+            f'  - meeting\n'
+            f'  - castanha\n'
+            f'  - silver\n'
+            f'---\n\n'
+            f'# {title}\n\n{body}'
+        )
+        (self.storage.silver_dir / f"{slug}.md").write_text(silver, encoding="utf-8")
+
+    def _run_cli(self, *args, stdin_data=None):
+        env = {**os.environ, **self.env_map}
+        return subprocess.run(
+            [sys.executable, str(CLI), *args],
+            input=stdin_data,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_label_crud_and_silver_frontmatter_byte_preservation(self):
+        lbl_client = create_label("Client", color="blue")
+        lbl_priv = create_label("Private", color="red")
+        self.assertEqual(lbl_client["id"], "client")
+        self.assertEqual(len(list_labels()), 2)
+
+        with self.assertRaises(LabelError):
+            create_label("client", color="green")
+        with self.assertRaises(LabelError):
+            create_label("BadColor", color="neon-pink")
+
+        renamed = rename_label("client", name="Clients", color="teal")
+        self.assertEqual(renamed["name"], "Clients")
+        self.assertEqual(renamed["color"], "teal")
+
+        slug = "2026-01-10_1000_client-call"
+        silver_path = self.storage.silver_dir / f"{slug}.md"
+        original_body = silver_path.read_text(encoding="utf-8").split("---\n\n", 1)[1]
+
+        assigned = set_meeting_labels(slug, ["client"], self.storage)
+        self.assertEqual(assigned, ["client"])
+        self.assertEqual(get_meeting_labels(slug, self.storage), ["client"])
+
+        silver_after = silver_path.read_text(encoding="utf-8")
+        self.assertIn('labels:\n  - "client"\n', silver_after)
+        self.assertEqual(silver_after.split("---\n\n", 1)[1], original_body)
+
+        # Add e remove preservam corpo byte a byte
+        add_meeting_label(slug, "private", self.storage)
+        self.assertEqual(get_meeting_labels(slug, self.storage), ["client", "private"])
+        remove_meeting_label(slug, "private", self.storage)
+        self.assertEqual(get_meeting_labels(slug, self.storage), ["client"])
+        self.assertEqual(silver_path.read_text(encoding="utf-8").split("---\n\n", 1)[1], original_body)
+
+        # Path traversal recusado
+        with self.assertRaises(LabelError):
+            set_meeting_labels("../escape", ["client"], self.storage)
+
+        # delete_label limpa catálogo, perfis e reuniões
+        save_access_profile({
+            "id": "p1",
+            "name": "P1",
+            "mode": "allow",
+            "allowed_labels": ["client"],
+            "denied_labels": ["private"],
+        })
+        res_del = delete_label("client", self.storage)
+        self.assertEqual(res_del["updated_meetings"], 1)
+        self.assertEqual(get_meeting_labels(slug, self.storage), [])
+        self.assertNotIn("labels:", silver_path.read_text(encoding="utf-8"))
+        self.assertEqual(list_access_profiles()[0]["allowed_labels"], [])
+
+    def test_meeting_allowed_deterministic_and_deny_first(self):
+        allow_prof = {
+            "mode": "allow",
+            "allowed_labels": ["client", "product"],
+            "denied_labels": ["private"],
+            "include_unlabeled": False,
+        }
+        self.assertTrue(meeting_allowed(["client"], allow_prof))
+        self.assertFalse(meeting_allowed(["client", "private"], allow_prof))  # deny-first
+        self.assertFalse(meeting_allowed([], allow_prof))
+        self.assertTrue(meeting_allowed([], {**allow_prof, "include_unlabeled": True}))
+        self.assertFalse(meeting_allowed(["other"], allow_prof))
+
+        except_prof = {
+            "mode": "all_except",
+            "allowed_labels": [],
+            "denied_labels": ["private"],
+            "include_unlabeled": False,
+        }
+        self.assertTrue(meeting_allowed(["anything"], except_prof))
+        self.assertFalse(meeting_allowed(["private"], except_prof))
+        self.assertFalse(meeting_allowed([], except_prof))
+        self.assertTrue(meeting_allowed([], {**except_prof, "include_unlabeled": True}))
+
+        # Modo desconhecido é fail-closed
+        self.assertFalse(meeting_allowed(["client"], {"mode": "weird"}))
+
+    def test_library_notes_and_cli_access_enforcement(self):
+        create_label("Client", color="blue")
+        create_label("Private", color="red")
+        set_meeting_labels("2026-01-10_1000_client-call", ["client"], self.storage)
+        set_meeting_labels("2026-01-11_1100_private-1on1", ["client", "private"], self.storage)
+
+        save_access_profile({
+            "id": "partner-bot",
+            "name": "Partner Bot",
+            "description": "Only non-private client meetings",
+            "mode": "allow",
+            "allowed_labels": ["client"],
+            "denied_labels": ["private"],
+            "include_unlabeled": False,
+        })
+
+        chk = check_access_profile("partner-bot", self.storage)
+        self.assertEqual(chk["total_count"], 3)
+        self.assertEqual(chk["allowed_count"], 1)
+        self.assertEqual(chk["blocked_count"], 2)
+        self.assertEqual(chk["allowed_slugs"], ["2026-01-10_1000_client-call"])
+
+        lib = MeetingLibrary(self.storage)
+        listed = lib.list(profile_id="partner-bot")
+        self.assertEqual([m["slug"] for m in listed["meetings"]], ["2026-01-10_1000_client-call"])
+        self.assertEqual(listed["meetings"][0]["labels"], ["client"])
+
+        # detail autorizado vs bloqueado
+        ok_detail = lib.detail("2026-01-10_1000_client-call", profile_id="partner-bot")
+        self.assertEqual(ok_detail["meeting"]["labels"], ["client"])
+        with self.assertRaises(LibraryError) as ctx:
+            lib.detail("2026-01-11_1100_private-1on1", profile_id="partner-bot")
+        self.assertIn("Acesso negado", str(ctx.exception))
+
+        # CLI library & notes com --profile e --label
+        r_lib = self._run_cli("library", "--profile", "partner-bot", "--json")
+        self.assertEqual(r_lib.returncode, 0, r_lib.stderr)
+        self.assertEqual([m["slug"] for m in json.loads(r_lib.stdout)["meetings"]], ["2026-01-10_1000_client-call"])
+
+        r_lib_deny = self._run_cli("library", "2026-01-11_1100_private-1on1", "--profile", "partner-bot", "--json")
+        self.assertNotEqual(r_lib_deny.returncode, 0)
+        self.assertIn("Acesso negado", r_lib_deny.stdout)
+
+        r_notes_list = self._run_cli("notes", "--label", "client", "--profile", "partner-bot", "--json")
+        self.assertEqual(r_notes_list.returncode, 0, r_notes_list.stderr)
+        self.assertEqual([n["slug"] for n in json.loads(r_notes_list.stdout)["notes"]], ["2026-01-10_1000_client-call"])
+
+        r_notes_deny = self._run_cli("notes", "2026-01-11_1100_private-1on1", "--profile", "partner-bot", "--json")
+        self.assertNotEqual(r_notes_deny.returncode, 0)
+        self.assertIn("Acesso negado", r_notes_deny.stdout)
+
+        r_notes_ok = self._run_cli("notes", "2026-01-10_1000_client-call", "--profile", "partner-bot", "--json")
+        self.assertEqual(r_notes_ok.returncode, 0, r_notes_ok.stderr)
+        self.assertEqual(json.loads(r_notes_ok.stdout)["labels"], ["client"])
+
+    def test_safe_export_manifest_revocation_and_symlink_protection(self):
+        create_label("Client", color="blue")
+        create_label("Private", color="red")
+        set_meeting_labels("2026-01-10_1000_client-call", ["client"], self.storage)
+        set_meeting_labels("2026-01-11_1100_private-1on1", ["private"], self.storage)
+
+        export_dir = self.root / "shared-out"
+        export_dir.mkdir()
+        unrelated = export_dir / "keep-me.md"
+        unrelated.write_text("# Unrelated user file\n", encoding="utf-8")
+
+        save_access_profile({
+            "id": "ext",
+            "name": "External",
+            "mode": "allow",
+            "allowed_labels": ["client"],
+            "denied_labels": ["private"],
+            "include_unlabeled": False,
+            "export_dir": str(export_dir),
+        })
+
+        r1 = export_access_profile("ext", storage=self.storage)
+        self.assertEqual(r1["exported_count"], 1)
+        self.assertEqual(r1["removed_count"], 0)
+        self.assertTrue((export_dir / "2026-01-10_1000_client-call.md").is_file())
+        self.assertFalse((export_dir / "2026-01-11_1100_private-1on1.md").exists())
+        self.assertTrue((export_dir / EXPORT_MANIFEST).is_file())
+        self.assertTrue(unrelated.is_file())
+
+        # Revoga acesso adicionando label negada -> arquivo exportado sai, arquivo alheio fica
+        add_meeting_label("2026-01-10_1000_client-call", "private", self.storage)
+        r2 = export_access_profile("ext", storage=self.storage)
+        self.assertEqual(r2["exported_count"], 0)
+        self.assertEqual(r2["removed_count"], 1)
+        self.assertFalse((export_dir / "2026-01-10_1000_client-call.md").exists())
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "# Unrelated user file\n")
+
+        # Symlink no destino é recusado
+        link_dir = self.root / "symlink-out"
+        link_dir.symlink_to(export_dir)
+        with self.assertRaises(AccessError):
+            export_access_profile("ext", target_dir=str(link_dir), storage=self.storage)
+
+        # Exportar sobre o acervo interno é recusado
+        with self.assertRaises(AccessError):
+            export_access_profile("ext", target_dir=str(self.storage.silver_dir), storage=self.storage)
+
+    def test_cli_labels_and_access_commands(self):
+        r1 = self._run_cli("labels", "create", "Engineering", "--color", "teal", "--json")
+        self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+        self.assertEqual(json.loads(r1.stdout)["label"]["id"], "engineering")
+
+        r2 = self._run_cli("labels", "set", "2026-01-10_1000_client-call", "engineering", "--json")
+        self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+        self.assertEqual(json.loads(r2.stdout)["labels"], ["engineering"])
+
+        r3 = self._run_cli(
+            "access", "save", "--stdin", "--json",
+            stdin_data=json.dumps({
+                "id": "eng-agent",
+                "name": "Engineering Agent",
+                "mode": "allow",
+                "allowed_labels": ["engineering"],
+                "denied_labels": [],
+                "include_unlabeled": False,
+            }),
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr + r3.stdout)
+        self.assertEqual(json.loads(r3.stdout)["profile"]["id"], "eng-agent")
+
+        r4 = self._run_cli("access", "check", "eng-agent", "--json")
+        self.assertEqual(r4.returncode, 0, r4.stderr + r4.stdout)
+        self.assertEqual(json.loads(r4.stdout)["allowed_count"], 1)
+
+        r5 = self._run_cli("access", "list", "--json")
+        self.assertEqual(r5.returncode, 0, r5.stderr)
+        self.assertEqual(len(json.loads(r5.stdout)["profiles"]), 1)
+
+        r6 = self._run_cli("access", "delete", "eng-agent", "--json")
+        self.assertEqual(r6.returncode, 0, r6.stderr)
+        self.assertEqual(delete_access_profile.__name__, "delete_access_profile")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -82,6 +82,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "groq_model": "whisper-large-v3-turbo",
         "deepgram_api_key": os.environ.get("DEEPGRAM_API_KEY", ""),
         "deepgram_model": "nova-2",
+        "openai_base_url": "https://api.openai.com/v1",
+        "openai_api_key": "",
+        "openai_model": "whisper-1",
+        "local_backend": "whisper_cpp",
+        "local_command": "",
+        "local_model": "small",
+        "local_base_url": "http://127.0.0.1:8080/v1",
+        "local_language": "",
         "vps_endpoint": "",
         "vps_auth_token": "",
         # Transcrição por canal (microfone e sistema separados). DESLIGADA: ligar
@@ -114,6 +122,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "fallback_provider": "groq",
         "api_key": os.environ.get("GROQ_API_KEY", ""),
         "model": "openai/gpt-oss-120b",  # llama-3.3-70b-versatile foi descontinuado na Groq
+        "openai_base_url": "https://api.openai.com/v1",
+        "openai_api_key": "",
+        "openai_model": "gpt-4o-mini",
+        "anthropic_api_key": "",
+        "anthropic_model": "claude-sonnet-4-20250514",
+        "anthropic_base_url": "https://api.anthropic.com",
     },
     "relocation": {
         # Mover gravação entre reuniões. Desligado por padrão até a revisão
@@ -137,6 +151,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Agentes que podem receber as notas de uma reunião pela biblioteca ("Compartilhar com…"):
     # [{"id": "...", "name": "...", "command": ["/caminho/do/programa"]}]. Protocolo em castanha/agents.py.
     "agents": [],
+    "labels": [],
+    "access_profiles": [],
     "zinom": {
         "enabled": False,
         "endpoint": "https://zinom.ai/mcp",
@@ -154,7 +170,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 # Chaves cujo valor é segredo: `castanha config show` nunca as mostra.
 SECRET_KEYS = ("token", "api_key", "auth_token", "groq_api_key", "deepgram_api_key",
-               "vps_auth_token", "secret", "password")
+               "openai_api_key", "anthropic_api_key", "vps_auth_token", "secret", "password")
 
 def get_config_dir() -> Path:
     xdg_config = os.environ.get("XDG_CONFIG_HOME")

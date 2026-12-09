@@ -2,9 +2,15 @@
 
 import json
 import hashlib
+import http.client
 import shlex
+import shutil
 import os
 import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
@@ -12,6 +18,41 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from castanha.config import load_config
 from castanha.secure_io import MAX_HTTP_ERROR_BYTES, read_bounded, read_json_bounded
+
+
+def _validate_http_url(url: str, label: str = "URL") -> str:
+    """Aceita somente URL http:// ou https:// com host explícito e sem caracteres de controle."""
+    if not isinstance(url, str):
+        raise ValueError(f"{label} inválida: use http:// ou https://")
+    clean = url.strip()
+    if not clean or any(c in clean for c in "\r\n\x00"):
+        raise ValueError(f"{label} inválida: use http:// ou https://")
+    parsed = urllib.parse.urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"{label} inválida: use http:// ou https://")
+    return clean.rstrip("/")
+
+
+def _is_official_openai(base_url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(base_url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "api.openai.com"
+
+
+def _parse_whisper_cpp_ts(ts: Any) -> float:
+    """Converte 'HH:MM:SS,mmm' ou 'HH:MM:SS.mmm' para segundos."""
+    if not isinstance(ts, str):
+        return 0.0
+    text = ts.strip().replace(",", ".")
+    parts = text.split(":")
+    if len(parts) != 3:
+        return 0.0
+    try:
+        return round(int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2]), 2)
+    except ValueError:
+        return 0.0
 
 @dataclass
 class Utterance:
@@ -384,6 +425,303 @@ class DeepgramTranscriber(BaseTranscriber):
             raw_response=data,
         )
 
+
+class OpenAICompatibleTranscriber(BaseTranscriber):
+    """Transcritor compatível com a API /audio/transcriptions (OpenAI, servidores locais, etc.)."""
+
+    def __init__(self, base_url: str, api_key: str = "", model: str = "whisper-1", language: str = "auto"):
+        self.base_url = _validate_http_url(base_url, "URL de transcrição")
+        self.api_key = str(api_key or "")
+        self.model = str(model or "whisper-1").strip() or "whisper-1"
+        self.language = str(language or "auto").strip() or "auto"
+        self._esperado = 0.0
+
+    def _endpoint(self) -> str:
+        if self.base_url.endswith("/audio/transcriptions"):
+            return self.base_url
+        return f"{self.base_url}/audio/transcriptions"
+
+    def _request(self, file_path: Path, response_format: str = "verbose_json") -> Dict[str, Any]:
+        with open(file_path, "rb") as f:
+            audio_bytes = f.read()
+
+        fields: Dict[str, str] = {
+            "model": self.model,
+            "response_format": response_format,
+        }
+        if self.language and self.language != "auto":
+            fields["language"] = self.language
+
+        files = {"file": (file_path.name, audio_bytes, audio_mime(file_path))}
+        body, content_type = build_multipart_form(fields, files)
+        headers = {
+            "Content-Type": content_type,
+            "User-Agent": "Castanha/0.2.0",
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        req = urllib.request.Request(
+            self._endpoint(),
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            return read_json_bounded(resp)
+
+    def _request_with_retry(self, file_path: Path, attempts: int = GROQ_ATTEMPTS_PER_CHUNK) -> Dict[str, Any]:
+        ultimo: Optional[Exception] = None
+        response_format = "verbose_json"
+        for tentativa in range(1, attempts + 1):
+            espera = float(2 ** tentativa)
+            try:
+                return self._request(file_path, response_format=response_format)
+            except urllib.error.HTTPError as e:
+                corpo = ""
+                try:
+                    corpo = read_bounded(e, max_bytes=MAX_HTTP_ERROR_BYTES).decode("utf-8", "replace")[:300]
+                except Exception:
+                    pass
+                if e.code == 400 and response_format == "verbose_json" and (
+                    "response_format" in corpo.lower() or "verbose_json" in corpo.lower()
+                ):
+                    response_format = "json"
+                    try:
+                        return self._request(file_path, response_format=response_format)
+                    except urllib.error.HTTPError as e2:
+                        corpo2 = ""
+                        try:
+                            corpo2 = read_bounded(e2, max_bytes=MAX_HTTP_ERROR_BYTES).decode("utf-8", "replace")[:300]
+                        except Exception:
+                            pass
+                        raise RuntimeError(f"Servidor de transcrição recusou o áudio (HTTP {e2.code}): {corpo2}") from e2
+                if e.code in (408, 429) or e.code >= 500:
+                    ultimo = RuntimeError(f"Servidor de transcrição HTTP {e.code}: {corpo}")
+                    pedido = _retry_after_seconds(e)
+                    if pedido and pedido > GROQ_MAX_WAIT_SEC:
+                        raise RuntimeError(
+                            f"Servidor de transcrição pediu para esperar {int(pedido // 60)} min ({corpo})"
+                        ) from e
+                    espera = pedido or espera
+                else:
+                    raise RuntimeError(f"Servidor de transcrição recusou o áudio (HTTP {e.code}): {corpo}") from e
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                ultimo = e
+            if tentativa < attempts:
+                espera = min(espera, GROQ_MAX_WAIT_SEC)
+                if self._esperado + espera > GROQ_MAX_TOTAL_WAIT_SEC:
+                    raise RuntimeError(f"Tempo limite de espera excedido na transcrição ({ultimo})")
+                self._esperado += espera
+                time.sleep(espera)
+        raise RuntimeError(f"Transcrição falhou em {attempts} tentativas: {ultimo}")
+
+    def transcribe(self, audio_path: Path, mode: str = "dual") -> TranscriptionResult:
+        size = audio_path.stat().st_size if audio_path.exists() else 0
+        if size > GROQ_MAX_FILE_BYTES:
+            chunks = chunk_audio(audio_path, chunk_sec=DEFAULT_CHUNK_DURATION_SEC)
+        else:
+            chunks = [(audio_path, 0.0)]
+
+        temp_dirs_to_clean = {c_path.parent for c_path, _ in chunks if c_path != audio_path}
+        all_utterances: List[Utterance] = []
+        full_text_parts: List[str] = []
+        raw_responses: List[Dict[str, Any]] = []
+        self._esperado = 0.0
+
+        try:
+            for chunk_file, offset_sec in chunks:
+                data = self._request_with_retry(chunk_file)
+                if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+                    raise ValueError("Resposta de transcrição sem texto válido; gravação preservada para retry")
+                raw_responses.append(data)
+                txt = (data.get("text") or "").strip()
+                if txt:
+                    full_text_parts.append(txt)
+                for seg in data.get("segments", []) or []:
+                    if not isinstance(seg, dict):
+                        continue
+                    all_utterances.append(Utterance(
+                        speaker="Falante",
+                        text=(seg.get("text") or "").strip(),
+                        start=round(offset_sec + float(seg.get("start", 0.0) or 0.0), 2),
+                        end=round(offset_sec + float(seg.get("end", 0.0) or 0.0), 2),
+                    ))
+        finally:
+            for t_dir in temp_dirs_to_clean:
+                shutil.rmtree(t_dir, ignore_errors=True)
+
+        return TranscriptionResult(
+            text=" ".join(full_text_parts),
+            utterances=all_utterances,
+            provider="openai_compatible",
+            raw_response=raw_responses[0] if len(raw_responses) == 1 else {"chunks": raw_responses},
+        )
+
+
+class LocalWhisperTranscriber(BaseTranscriber):
+    """Transcritor local 100% offline (whisper.cpp, faster-whisper ou servidor HTTP local)."""
+
+    def __init__(
+        self,
+        backend: str = "whisper_cpp",
+        model: str = "small",
+        command: str = "",
+        base_url: str = "http://127.0.0.1:8080/v1",
+        language: str = "auto",
+    ):
+        self.backend = str(backend or "whisper_cpp").strip().lower()
+        self.model = str(model or "small").strip() or "small"
+        self.command = str(command or "").strip()
+        self.base_url = str(base_url or "http://127.0.0.1:8080/v1").strip()
+        self.language = str(language or "auto").strip() or "auto"
+
+    def _resolve_whisper_cpp_cmd(self) -> List[str]:
+        if self.command:
+            parts = shlex.split(self.command)
+            if not parts:
+                raise RuntimeError("Comando local_command vazio para whisper.cpp.")
+            exe = parts[0]
+            if not (shutil.which(exe) or Path(exe).is_file()):
+                raise RuntimeError(f"Executável do whisper.cpp não encontrado: {exe}")
+            return parts
+        found = shutil.which("whisper-cli") or shutil.which("whisper-cpp")
+        if not found:
+            raise RuntimeError("whisper-cli/whisper-cpp não encontrado no PATH; configure local_command.")
+        return [found]
+
+    def _transcribe_whisper_cpp(self, audio_path: Path) -> TranscriptionResult:
+        cmd_prefix = self._resolve_whisper_cpp_cmd()
+        with tempfile.TemporaryDirectory(prefix="castanha_whisper_") as tmp:
+            tmp_dir = Path(tmp)
+            wav_path = tmp_dir / "input.wav"
+            conv = subprocess.run(
+                ["ffmpeg", "-nostdin", "-y", "-i", str(audio_path), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_path)],
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+            if conv.returncode != 0 or not wav_path.exists():
+                raise RuntimeError(f"Falha ao converter áudio para WAV 16 kHz mono: {conv.stderr.strip()[:200]}")
+
+            out_prefix = tmp_dir / "out"
+            args = list(cmd_prefix)
+            if "-m" not in args and "--model" not in args:
+                args.extend(["-m", self.model])
+            args.extend(["-f", str(wav_path), "-oj", "-otxt", "-of", str(out_prefix)])
+            if self.language and self.language != "auto" and "-l" not in args and "--language" not in args:
+                args.extend(["-l", self.language])
+
+            res = subprocess.run(args, capture_output=True, text=True, timeout=3600)
+            if res.returncode != 0:
+                raise RuntimeError(f"whisper.cpp falhou (código {res.returncode}): {res.stderr.strip()[:300]}")
+
+            json_out = Path(f"{out_prefix}.json")
+            txt_out = Path(f"{out_prefix}.txt")
+            utterances: List[Utterance] = []
+            text_parts: List[str] = []
+            raw_data: Dict[str, Any] = {"backend": "whisper_cpp", "model": self.model}
+
+            if json_out.is_file():
+                data = json.loads(json_out.read_text(encoding="utf-8"))
+                raw_data = data if isinstance(data, dict) else {"backend": "whisper_cpp", "raw": data}
+                items = data.get("transcription") if isinstance(data, dict) else None
+                if isinstance(items, list):
+                    for seg in items:
+                        if not isinstance(seg, dict):
+                            continue
+                        seg_text = str(seg.get("text") or "").strip()
+                        if not seg_text:
+                            continue
+                        offsets = seg.get("offsets") if isinstance(seg.get("offsets"), dict) else {}
+                        ts = seg.get("timestamps") if isinstance(seg.get("timestamps"), dict) else {}
+                        if "from" in offsets and "to" in offsets:
+                            start = round(float(offsets["from"]) / 1000.0, 2)
+                            end = round(float(offsets["to"]) / 1000.0, 2)
+                        else:
+                            start = _parse_whisper_cpp_ts(ts.get("from"))
+                            end = _parse_whisper_cpp_ts(ts.get("to"))
+                        utterances.append(Utterance(speaker="Falante", text=seg_text, start=start, end=end))
+                        text_parts.append(seg_text)
+                elif isinstance(data, dict) and isinstance(data.get("segments"), list):
+                    for seg in data["segments"]:
+                        if not isinstance(seg, dict):
+                            continue
+                        seg_text = str(seg.get("text") or "").strip()
+                        if seg_text:
+                            utterances.append(Utterance(
+                                speaker="Falante",
+                                text=seg_text,
+                                start=round(float(seg.get("start", 0.0) or 0.0), 2),
+                                end=round(float(seg.get("end", 0.0) or 0.0), 2),
+                            ))
+                            text_parts.append(seg_text)
+                elif isinstance(data, dict) and isinstance(data.get("text"), str):
+                    text_parts.append(data["text"].strip())
+
+            if not text_parts and txt_out.is_file():
+                txt = txt_out.read_text(encoding="utf-8", errors="replace").strip()
+                if txt:
+                    text_parts.append(txt)
+            if not text_parts and res.stdout.strip():
+                text_parts.append(res.stdout.strip())
+
+            return TranscriptionResult(
+                text=" ".join(p for p in text_parts if p).strip(),
+                utterances=utterances,
+                provider="local_whisper",
+                raw_response=raw_data,
+            )
+
+    def _transcribe_faster_whisper(self, audio_path: Path) -> TranscriptionResult:
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError as exc:
+            raise RuntimeError(
+                "Pacote faster-whisper não instalado. Instale com: pip install faster-whisper"
+            ) from exc
+
+        model = WhisperModel(self.model, device="cpu", compute_type="int8")
+        lang = None if self.language in ("", "auto") else self.language
+        segments, _info = model.transcribe(str(audio_path), language=lang)
+        utterances: List[Utterance] = []
+        parts: List[str] = []
+        for seg in segments:
+            seg_text = str(getattr(seg, "text", "") or "").strip()
+            if not seg_text:
+                continue
+            start = round(float(getattr(seg, "start", 0.0) or 0.0), 2)
+            end = round(float(getattr(seg, "end", 0.0) or 0.0), 2)
+            utterances.append(Utterance(speaker="Falante", text=seg_text, start=start, end=end))
+            parts.append(seg_text)
+
+        return TranscriptionResult(
+            text=" ".join(parts).strip(),
+            utterances=utterances,
+            provider="local_whisper",
+            raw_response={"backend": "faster_whisper", "model": self.model},
+        )
+
+    def transcribe(self, audio_path: Path, mode: str = "dual") -> TranscriptionResult:
+        if self.backend == "http":
+            res = OpenAICompatibleTranscriber(
+                base_url=self.base_url,
+                api_key="",
+                model=self.model,
+                language=self.language,
+            ).transcribe(audio_path, mode=mode)
+            return TranscriptionResult(
+                text=res.text,
+                utterances=res.utterances,
+                provider="local_whisper",
+                raw_response=res.raw_response,
+            )
+        if self.backend == "whisper_cpp":
+            return self._transcribe_whisper_cpp(audio_path)
+        if self.backend == "faster_whisper":
+            return self._transcribe_faster_whisper(audio_path)
+        raise ValueError(f"Backend local_whisper inválido: {self.backend}")
+
 class TranscriptionPending(RuntimeError):
     """Job aceito ou transporte indisponível; retomar usando o mesmo original."""
 
@@ -698,6 +1036,10 @@ def get_transcriber(estimated_duration_sec: float = 60.0) -> BaseTranscriber:
     if str(t_cfg.get("provider", "")).lower() == "mock" or os.environ.get("CASTANHA_MOCK_TRANSCRIBER") == "1":
         return MockTranscriber()
     provider = t_cfg.get("provider", "vps_ssh")
+    if provider == "none":
+        raise TranscriptionPending(
+            "Transcrição desativada; o áudio está salvo e basta configurar um modelo de transcrição."
+        )
     if provider == "groq":
         if (t_cfg.get("groq_fallback_mode", "manual") != "manual"
                 or type(t_cfg.get("provider_revision", 0)) is not int
@@ -711,8 +1053,46 @@ def get_transcriber(estimated_duration_sec: float = 60.0) -> BaseTranscriber:
         transcriber = GroqTranscriber(groq_key, t_cfg.get("groq_model", "whisper-large-v3-turbo"))
         transcriber.language = t_cfg.get("language", "auto")
         return transcriber
+    if provider == "deepgram":
+        dg_key = t_cfg.get("deepgram_api_key") or os.environ.get("DEEPGRAM_API_KEY", "")
+        if not dg_key:
+            raise TranscriptionPending("Deepgram sem chave de API; áudio preservado")
+        return DeepgramTranscriber(dg_key, t_cfg.get("deepgram_model", "nova-2"))
+    if provider == "openai_compatible":
+        base_url = str(t_cfg.get("openai_base_url") or "https://api.openai.com/v1").strip()
+        try:
+            base_url = _validate_http_url(base_url, "URL de transcrição")
+        except ValueError as exc:
+            raise TranscriptionPending(str(exc)) from exc
+        api_key = str(t_cfg.get("openai_api_key") or "")
+        if not api_key and _is_official_openai(base_url):
+            api_key = os.environ.get("OPENAI_API_KEY", "")
+        if not api_key and _is_official_openai(base_url):
+            raise TranscriptionPending("OpenAI sem chave de API; áudio preservado")
+        return OpenAICompatibleTranscriber(
+            base_url=base_url,
+            api_key=api_key,
+            model=str(t_cfg.get("openai_model") or "whisper-1"),
+            language=str(t_cfg.get("language") or "auto"),
+        )
+    if provider == "local_whisper":
+        backend = str(t_cfg.get("local_backend") or "whisper_cpp").strip().lower()
+        base_url = str(t_cfg.get("local_base_url") or "http://127.0.0.1:8080/v1").strip()
+        if backend == "http":
+            try:
+                base_url = _validate_http_url(base_url, "URL local de transcrição")
+            except ValueError as exc:
+                raise TranscriptionPending(str(exc)) from exc
+        local_lang = str(t_cfg.get("local_language") or t_cfg.get("language") or "auto")
+        return LocalWhisperTranscriber(
+            backend=backend,
+            model=str(t_cfg.get("local_model") or "small"),
+            command=str(t_cfg.get("local_command") or ""),
+            base_url=base_url,
+            language=local_lang,
+        )
     if provider != "vps_ssh":
-        raise TranscriptionPending("Provedor não suportado; selecione VPS ou revisão manual Groq")
+        raise TranscriptionPending("Provedor não suportado; selecione um provedor válido nas configurações")
     vps_host = t_cfg.get("vps_ssh_host", "zinom-vps")
     if vps_host:
         return VpsSshTranscriber(vps_host, vps_contract(t_cfg))
@@ -731,6 +1111,17 @@ def provider_selection(transcriber, config):
     if type(transcriber) is GroqTranscriber:
         return {**selection, "selected_provider": "groq", "model": transcriber.model,
                 "language": getattr(transcriber, "language", None) or config.get("language", "auto")}
+    if type(transcriber) is DeepgramTranscriber:
+        return {**selection, "selected_provider": "deepgram", "model": transcriber.model}
+    if type(transcriber) is OpenAICompatibleTranscriber:
+        return {**selection, "selected_provider": "openai_compatible",
+                "base_url": transcriber.base_url, "model": transcriber.model,
+                "language": transcriber.language}
+    if type(transcriber) is LocalWhisperTranscriber:
+        return {**selection, "selected_provider": "local_whisper",
+                "backend": transcriber.backend, "model": transcriber.model,
+                "command": transcriber.command, "base_url": transcriber.base_url,
+                "language": transcriber.language}
     return None
 
 
@@ -739,11 +1130,12 @@ def restore_provider(selection, require_credentials=True):
     if (not isinstance(selection, dict) or selection.get("version") != 1
             or type(selection.get("revision")) is not int or selection["revision"] < 0):
         raise TranscriptionPending("Seleção de provedor inválida; preservada")
-    if selection.get("selected_provider") == "vps_ssh":
+    selected = selection.get("selected_provider")
+    if selected == "vps_ssh":
         if not isinstance(selection.get("host"), str) or not isinstance(selection.get("contract"), dict):
             raise TranscriptionPending("Seleção VPS inválida; preservada")
         return VpsSshTranscriber(selection["host"], selection["contract"])
-    if selection.get("selected_provider") == "groq":
+    if selected == "groq":
         if (selection.get("fallback_from") != "vps_ssh" or selection["revision"] <= 0
                 or not isinstance(selection.get("model"), str) or not selection["model"]
                 or not isinstance(selection.get("language"), str)):
@@ -755,4 +1147,44 @@ def restore_provider(selection, require_credentials=True):
         transcriber = GroqTranscriber(key, selection["model"])
         transcriber.language = selection["language"]
         return transcriber
+    if selected == "deepgram":
+        if not isinstance(selection.get("model"), str) or not selection["model"]:
+            raise TranscriptionPending("Seleção Deepgram inválida; preservada")
+        cfg = load_config().get("transcription", {})
+        key = cfg.get("deepgram_api_key") or os.environ.get("DEEPGRAM_API_KEY", "")
+        if not key and require_credentials:
+            raise TranscriptionPending("Deepgram sem chave; seleção preservada")
+        return DeepgramTranscriber(key, selection["model"])
+    if selected == "openai_compatible":
+        base_url = selection.get("base_url")
+        model = selection.get("model")
+        language = selection.get("language", "auto")
+        if (not isinstance(base_url, str) or not isinstance(model, str) or not model
+                or not isinstance(language, str)):
+            raise TranscriptionPending("Seleção OpenAI-compatible inválida; preservada")
+        try:
+            base_url = _validate_http_url(base_url, "URL de transcrição")
+        except ValueError as exc:
+            raise TranscriptionPending("Seleção OpenAI-compatible com URL inválida; preservada") from exc
+        cfg = load_config().get("transcription", {})
+        key = str(cfg.get("openai_api_key") or "")
+        if not key and _is_official_openai(base_url):
+            key = os.environ.get("OPENAI_API_KEY", "")
+        if not key and require_credentials and _is_official_openai(base_url):
+            raise TranscriptionPending("OpenAI sem chave; seleção preservada")
+        return OpenAICompatibleTranscriber(base_url=base_url, api_key=key, model=model, language=language)
+    if selected == "local_whisper":
+        backend = selection.get("backend")
+        model = selection.get("model")
+        command = selection.get("command", "")
+        base_url = selection.get("base_url", "http://127.0.0.1:8080/v1")
+        language = selection.get("language", "auto")
+        if (backend not in ("whisper_cpp", "faster_whisper", "http")
+                or not isinstance(model, str) or not model
+                or not isinstance(command, str) or not isinstance(base_url, str)
+                or not isinstance(language, str)):
+            raise TranscriptionPending("Seleção local_whisper inválida; preservada")
+        return LocalWhisperTranscriber(
+            backend=backend, model=model, command=command, base_url=base_url, language=language
+        )
     raise TranscriptionPending("Provedor persistido desconhecido; seleção preservada")
