@@ -343,6 +343,15 @@ def cmd_notes(args):
     profile_id = getattr(args, "profile", None)
     filter_labels = getattr(args, "label", None)
     if slug:
+        from castanha.library import LibraryError, _component
+        try:
+            slug = _component(slug)
+        except LibraryError as exc:
+            if getattr(args, "json", False):
+                print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+            else:
+                print(str(exc), file=sys.stderr)
+            sys.exit(1)
         profile = None
         if profile_id:
             from castanha.labels import AccessError, get_access_profile, meeting_allowed
@@ -354,7 +363,14 @@ def cmd_notes(args):
                 else:
                     print(str(exc), file=sys.stderr)
                 sys.exit(1)
-        meeting = storage.get_meeting(slug)
+        try:
+            meeting = storage.get_meeting(slug, fail_closed_on_metadata_error=(profile is not None))
+        except (ValueError, OSError) as exc:
+            if getattr(args, "json", False):
+                print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+            else:
+                print(str(exc), file=sys.stderr)
+            sys.exit(1)
         if not meeting:
             if getattr(args, "json", False):
                 print(json.dumps({"status": "error", "error": t("cli.notes.not_found", slug=slug)}, ensure_ascii=False))

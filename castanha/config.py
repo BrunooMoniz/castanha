@@ -90,6 +90,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "local_model": "small",
         "local_base_url": "http://127.0.0.1:8080/v1",
         "local_language": "",
+        "vps_ssh_host": "",
         "vps_endpoint": "",
         "vps_auth_token": "",
         # Transcrição por canal (microfone e sistema separados). DESLIGADA: ligar
@@ -97,10 +98,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "por_canal": False,
     },
     "llm": {
-        # "hermes_ssh": Hermes Agent na VPS, com as assinaturas do Bruno (Claude e
-        # Codex), sem ferramentas nem memória. "groq" continua válido como primário.
-        "provider": "hermes_ssh",
-        "hermes_ssh_host": "zinom-vps",
+        # Padrão seguro para novas instalações: "none" (sem envio externo ou SSH).
+        # Setups existentes com "hermes_ssh" ou "openclaw_ssh" no config.json continuam válidos.
+        "provider": "none",
+        "hermes_ssh_host": "",
         # Cadeia ordenada: o próximo modelo só entra quando o anterior falhou de fato.
         "hermes_models": [
             {"provider": "anthropic", "model": "claude-opus-5"},
@@ -108,9 +109,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         ],
         "hermes_reasoning": "medium",
         "hermes_timeout_sec": 900,
-        # "openclaw_ssh": mesmo fluxo, pela CLI do OpenClaw 2.0 na VPS .68.
+        # "openclaw_ssh": mesmo fluxo, pela CLI do OpenClaw 2.0 na VPS.
         # O gateway só escuta em loopback lá; o job roda na própria VPS.
-        "openclaw_ssh_host": "zinom-vps",
+        "openclaw_ssh_host": "",
         "openclaw_models": [
             {"provider": "anthropic", "model": "claude-opus-5"},
             {"provider": "openai", "model": "gpt-5.5"},

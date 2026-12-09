@@ -419,6 +419,122 @@ class TestCommunitySummarizer(_IsolatedEnvMixin, unittest.TestCase):
         with_lbl = silver_frontmatter({"title": "Com Label", "recorded_at": "2026-01-01", "labels": ["alpha", "beta"]})
         self.assertIn('labels:\n  - "alpha"\n  - "beta"\n', with_lbl)
 
+    def test_p1_redirects_refused_and_secrets_redacted_in_transcription_and_llm(self):
+        from castanha.summarizer import LlmTooLarge, LlmUnavailable
+
+        leaked = []
+
+        class SinkHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                leaked.append(dict(self.headers))
+                self.send_response(200)
+                self.end_headers()
+
+        sink_srv = _start_server(SinkHandler)
+        self.addCleanup(sink_srv.server_close)
+        self.addCleanup(sink_srv.shutdown)
+        sink_url = f"http://127.0.0.1:{sink_srv.server_port}/leak"
+
+        class EvilHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if self.path.startswith("/redir"):
+                    self.send_response(307)
+                    self.send_header("Location", sink_url)
+                    self.end_headers()
+                    return
+                if self.path.startswith("/echo-401"):
+                    raw = b'{"error":"invalid api key sk-proj-leaked-key-999 and Bearer secret-bearer-777"}'
+                    self.send_response(401)
+                elif self.path.startswith("/echo-413"):
+                    raw = b'{"error":"too large for sk-ant-leaked-413-secret"}'
+                    self.send_response(413)
+                else:
+                    raw = b"{}"
+                    self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        evil_srv = _start_server(EvilHandler)
+        self.addCleanup(evil_srv.server_close)
+        self.addCleanup(evil_srv.shutdown)
+        base = f"http://127.0.0.1:{evil_srv.server_port}"
+
+        audio = self.root / "clip.ogg"
+        audio.write_bytes(b"fake-audio")
+
+        # 1) Redirect bloqueado em transcrição OpenAI-compatible (sem vazar Authorization)
+        tr_redir = OpenAICompatibleTranscriber(f"{base}/redir", api_key="sk-proj-leaked-key-999")
+        with self.assertRaises(RuntimeError) as ctx:
+            tr_redir.transcribe(audio)
+        self.assertIn("redirecionar", str(ctx.exception).lower())
+        self.assertEqual(leaked, [])
+
+        # 2) Redirect bloqueado em LLM OpenAI-compatible e Anthropic (sem vazar Authorization/x-api-key)
+        save_config({
+            "llm": {
+                "provider": "openai_compatible",
+                "openai_base_url": f"{base}/redir",
+                "openai_api_key": "sk-proj-leaked-key-999",
+            }
+        })
+        with self.assertRaises(LlmUnavailable):
+            MeetingSummarizer()._call_llm("sys", "usr")
+
+        save_config({
+            "llm": {
+                "provider": "anthropic",
+                "anthropic_base_url": f"{base}/redir",
+                "anthropic_api_key": "sk-ant-leaked-413-secret",
+            }
+        })
+        with self.assertRaises(LlmUnavailable):
+            MeetingSummarizer()._call_llm("sys", "usr")
+        self.assertEqual(leaked, [])
+
+        # 3) Erro 401/413 ecoando a chave nunca vaza a chave em exceções
+        tr_401 = OpenAICompatibleTranscriber(f"{base}/echo-401", api_key="sk-proj-leaked-key-999")
+        with self.assertRaises(RuntimeError) as ctx_err:
+            tr_401.transcribe(audio)
+        self.assertNotIn("sk-proj-leaked-key-999", str(ctx_err.exception))
+        self.assertNotIn("secret-bearer-777", str(ctx_err.exception))
+        self.assertIn("<oculto>", str(ctx_err.exception))
+
+        save_config({
+            "llm": {
+                "provider": "anthropic",
+                "anthropic_base_url": f"{base}/echo-413/v1/messages",
+                "anthropic_api_key": "sk-ant-leaked-413-secret",
+            }
+        })
+        with self.assertRaises(LlmTooLarge) as ctx_413:
+            MeetingSummarizer()._call_llm("sys", "usr")
+        self.assertNotIn("sk-ant-leaked-413-secret", str(ctx_413.exception))
+        self.assertIn("<oculto>", str(ctx_413.exception))
+
+        # 4) URLs com credenciais embutidas são rejeitadas em transcrição e LLM
+        with self.assertRaises(ValueError):
+            OpenAICompatibleTranscriber("https://user:pass@api.example.com/v1")
+        save_config({
+            "llm": {
+                "provider": "openai_compatible",
+                "openai_base_url": "https://user:pass@api.example.com/v1",
+                "openai_api_key": "sk-demo",
+            }
+        })
+        with self.assertRaises(LlmUnavailable):
+            MeetingSummarizer()._call_llm("sys", "usr")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,10 +21,13 @@ import errno
 import io
 import json
 import os
+import re
 import stat
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional
 
 # Modos exigidos: diretório só do dono, arquivo de segredo só do dono.
 DIR_MODE = 0o700
@@ -261,3 +264,43 @@ def read_json_bounded(resp: Any, max_bytes: int = MAX_HTTP_BODY_BYTES) -> Any:
 def read_text_bounded(resp: Any, max_bytes: int = MAX_HTTP_BODY_BYTES) -> str:
     """Corpo limitado como texto (feeds iCal, respostas não-JSON)."""
     return read_bounded(resp, max_bytes).decode("utf-8", "replace")
+
+
+class RedirectRefusedError(urllib.error.URLError):
+    """Redirect HTTP recusado para evitar vazamento de credenciais e SSRF."""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Bloqueia qualquer redirect HTTP (301/302/303/307/308)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RedirectRefusedError(f"Redirect HTTP {code} recusado por segurança.")
+
+
+def urlopen_no_redirect(req: urllib.request.Request, timeout: float = 30):
+    """Executa requisição HTTP falhando explicitamente em qualquer redirect."""
+    opener = urllib.request.build_opener(NoRedirect)
+    return opener.open(req, timeout=timeout)
+
+
+_SECRET_PATTERNS = (
+    (re.compile(r"(?i)\b(Bearer\s+)[^\s\"'`,;)}\]]+"), r"\1<oculto>"),
+    (re.compile(r"(?i)\b(Token\s+)[^\s\"'`,;)}\]]+"), r"\1<oculto>"),
+    (re.compile(r"(?i)(x-api-key\s*[:=]\s*)[^\s\"'`,;)}\]]+"), r"\1<oculto>"),
+    (re.compile(r"\b(?:sk-(?:proj-|ant-|or-v1-)?|gsk_|dg_|acct_)[A-Za-z0-9._-]{6,}"), "<oculto>"),
+)
+
+
+def sanitize_secret_text(message: Any, secrets: Iterable[str] = ()) -> str:
+    """Remove segredos explícitos e padrões comuns de chaves/tokens antes de logar ou persistir erros."""
+    clean = str(message or "")
+    for secret in secrets:
+        if isinstance(secret, str):
+            stripped = secret.strip()
+            if len(stripped) >= 4:
+                clean = clean.replace(stripped, "<oculto>")
+            if secret and len(secret) >= 4 and secret != stripped:
+                clean = clean.replace(secret, "<oculto>")
+    for pattern, repl in _SECRET_PATTERNS:
+        clean = pattern.sub(repl, clean)
+    return clean

@@ -208,7 +208,7 @@ def parse_frontmatter_labels(silver_text: str) -> List[str]:
                     i += 1
                 continue
         i += 1
-    return sorted({lbl for lbl in labels if lbl})
+    return sorted({lbl.strip().lower() for lbl in labels if isinstance(lbl, str) and lbl.strip()})
 
 
 def _update_silver_frontmatter_labels(silver_path: Path, labels: List[str]) -> None:

@@ -251,6 +251,175 @@ class TestSettingsAndCli(unittest.TestCase):
         self.assertEqual(got["transcription"]["provider"], "local_whisper")
         self.assertEqual(got["llm"]["provider"], "none")
 
+    def test_p0_ssh_option_injection_blocked_in_save_and_test(self):
+        malicious_hosts = [
+            "-oProxyCommand=touch /tmp/pwned",
+            "-F/etc/passwd",
+            "host;id",
+            "host with spaces",
+            "host\nProxyCommand=id",
+            "host\x00evil",
+        ]
+        for bad in malicious_hosts:
+            with self.assertRaises(SettingsError, msg=f"vps_ssh_host deveria falhar: {bad!r}"):
+                save_settings({"transcription": {"vps_ssh_host": bad}})
+            with self.assertRaises(SettingsError, msg=f"hermes_ssh_host deveria falhar: {bad!r}"):
+                save_settings({"llm": {"hermes_ssh_host": bad}})
+            with self.assertRaises(SettingsError, msg=f"openclaw_ssh_host deveria falhar: {bad!r}"):
+                save_settings({"llm": {"openclaw_ssh_host": bad}})
+
+            with patch("castanha.settings.subprocess.run") as run_mock:
+                r1 = test_connection({"target": "transcription", "provider": "vps_ssh", "vps_ssh_host": bad})
+                r2 = test_connection({"target": "llm", "provider": "hermes_ssh", "hermes_ssh_host": bad})
+                r3 = test_connection({"target": "llm", "provider": "openclaw_ssh", "openclaw_ssh_host": bad})
+            self.assertFalse(r1["ok"])
+            self.assertFalse(r2["ok"])
+            self.assertFalse(r3["ok"])
+            run_mock.assert_not_called()
+
+        # Host válido funciona e sempre passa "--" antes do host no comando ssh
+        with patch("castanha.settings.subprocess.run") as run_mock:
+            run_mock.return_value = subprocess.CompletedProcess(["ssh"], 0, "", "")
+            res = test_connection({"target": "transcription", "provider": "vps_ssh", "vps_ssh_host": "user@demo-vps:22"})
+        self.assertTrue(res["ok"])
+        cmd = run_mock.call_args.args[0]
+        self.assertIn("--", cmd)
+        self.assertEqual(cmd[cmd.index("--") + 1], "user@demo-vps:22")
+
+    def test_p1_http_redirects_refused_without_leaking_auth_headers(self):
+        leaked = []
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                leaked.append({
+                    "auth": self.headers.get("Authorization"),
+                    "x_api_key": self.headers.get("x-api-key"),
+                })
+                raw = b'{"data": []}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        target_srv = _start_server(TargetHandler)
+        self.addCleanup(target_srv.server_close)
+        self.addCleanup(target_srv.shutdown)
+        target_url = f"http://127.0.0.1:{target_srv.server_port}/v1/models"
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(307)
+                self.send_header("Location", target_url)
+                self.end_headers()
+
+        redir_srv = _start_server(RedirectHandler)
+        self.addCleanup(redir_srv.server_close)
+        self.addCleanup(redir_srv.shutdown)
+
+        r_oa = test_connection({
+            "target": "llm",
+            "provider": "openai_compatible",
+            "openai_base_url": f"http://127.0.0.1:{redir_srv.server_port}/v1",
+            "openai_api_key": "sk-secret-must-not-redirect",
+        })
+        r_ant = test_connection({
+            "target": "llm",
+            "provider": "anthropic",
+            "anthropic_base_url": f"http://127.0.0.1:{redir_srv.server_port}",
+            "anthropic_api_key": "sk-ant-must-not-redirect",
+        })
+        self.assertFalse(r_oa["ok"])
+        self.assertFalse(r_ant["ok"])
+        self.assertIn("Redirect", r_oa["message"])
+        self.assertIn("Redirect", r_ant["message"])
+        self.assertEqual(leaked, [])
+
+    def test_p1_partial_community_config_never_inherits_ssh_or_fake_llm_ready(self):
+        from castanha.labels import create_label
+        from castanha.summarizer import MeetingSummarizer
+
+        # Sem config.json: provedores padrão de comunidade são 'none', nunca hermes_ssh/vps_ssh
+        initial = get_settings()
+        self.assertEqual(initial["transcription"]["provider"], "none")
+        self.assertEqual(initial["llm"]["provider"], "none")
+        self.assertEqual(initial["llm"]["hermes_ssh_host"], "")
+        self.assertEqual(initial["llm"]["openclaw_ssh_host"], "")
+        self.assertEqual(initial["transcription"]["vps_ssh_host"], "")
+        self.assertEqual(initial["integrations"]["zinom"]["endpoint"], "")
+        self.assertFalse(initial["setup"]["transcription_ready"])
+        self.assertFalse(initial["setup"]["llm_ready"])
+        self.assertTrue(initial["setup"]["needs_setup"])
+
+        # Criar apenas uma label gera config.json sem transcription/llm: ambos seguem não prontos e seguros
+        create_label("Product", color="blue")
+        after_label = get_settings()
+        self.assertTrue(after_label["setup"]["config_exists"])
+        self.assertFalse(after_label["setup"]["transcription_ready"])
+        self.assertFalse(after_label["setup"]["llm_ready"])
+        self.assertTrue(after_label["setup"]["needs_setup"])
+        self.assertEqual(after_label["transcription"]["provider"], "none")
+        self.assertEqual(after_label["llm"]["provider"], "none")
+        with self.assertRaises(TranscriptionPending):
+            get_transcriber()
+        self.assertEqual(MeetingSummarizer().provider, "none")
+
+        # Salvar somente transcription não marca llm_ready=True nem herda hermes_ssh
+        after_t = save_settings({
+            "transcription": {"provider": "local_whisper", "local_backend": "whisper_cpp", "local_model": "small"}
+        })
+        self.assertTrue(after_t["setup"]["transcription_ready"])
+        self.assertFalse(after_t["setup"]["llm_ready"])
+        self.assertEqual(after_t["llm"]["provider"], "none")
+        self.assertEqual(MeetingSummarizer().provider, "none")
+
+        # Setup legado explícito no config.json continua pronto sem migração
+        save_config({
+            "transcription": {"provider": "vps_ssh", "vps_ssh_host": "legacy-box"},
+            "llm": {"provider": "hermes_ssh", "hermes_ssh_host": "legacy-box"},
+        })
+        legacy = get_settings()
+        self.assertEqual(legacy["transcription"]["provider"], "vps_ssh")
+        self.assertEqual(legacy["llm"]["provider"], "hermes_ssh")
+        self.assertTrue(legacy["setup"]["transcription_ready"])
+        self.assertTrue(legacy["setup"]["llm_ready"])
+
+    def test_p2_url_credentials_zinom_endpoint_and_control_chars_validation(self):
+        # Credenciais embutidas na URL são recusadas
+        for bad_url in ("https://user:pass@api.example.com/v1", "http://token@127.0.0.1:8080/v1"):
+            with self.assertRaises(SettingsError):
+                save_settings({"transcription": {"openai_base_url": bad_url}})
+            with self.assertRaises(SettingsError):
+                save_settings({"llm": {"openai_base_url": bad_url}})
+            with self.assertRaises(SettingsError):
+                save_settings({"llm": {"anthropic_base_url": bad_url}})
+
+        # Endpoint Zinom vazio permanece vazio (sem fallback literal para servidor externo)
+        saved = save_settings({"integrations": {"zinom": {"enabled": False, "endpoint": ""}}})
+        self.assertEqual(saved["integrations"]["zinom"]["endpoint"], "")
+
+        # Caracteres de controle rejeitados em todos os campos texto
+        text_fields_t = (
+            "language", "openai_model", "groq_model", "deepgram_model",
+            "local_command", "local_model", "local_language",
+        )
+        for field in text_fields_t:
+            for ctrl in ("bad\nval", "bad\rval", "bad\x00val"):
+                with self.assertRaises(SettingsError, msg=f"transcription.{field} deveria recusar {ctrl!r}"):
+                    save_settings({"transcription": {field: ctrl}})
+
+        text_fields_l = ("openai_model", "anthropic_model", "model", "fallback_provider")
+        for field in text_fields_l:
+            for ctrl in ("bad\nval", "bad\rval", "bad\x00val"):
+                with self.assertRaises(SettingsError, msg=f"llm.{field} deveria recusar {ctrl!r}"):
+                    save_settings({"llm": {field: ctrl}})
+
 
 if __name__ == "__main__":
     unittest.main()

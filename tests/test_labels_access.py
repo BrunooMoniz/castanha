@@ -327,6 +327,102 @@ class TestLabelsAndAccess(unittest.TestCase):
         self.assertEqual(r6.returncode, 0, r6.stderr)
         self.assertEqual(delete_access_profile.__name__, "delete_access_profile")
 
+    def test_p0_notes_traversal_symlink_and_deny_first_bypass_blocked(self):
+        # Reunião com label negada APENAS no bronze/metadata.json (silver sem labels)
+        slug = "2026-01-15_1500_secret-deal"
+        bronze = self.storage.bronze_dir / slug
+        bronze.mkdir(parents=True, exist_ok=True)
+        (bronze / "metadata.json").write_text(
+            json.dumps({"slug": slug, "title": "Secret Deal", "recorded_at": "2026-01-15T15:00:00", "labels": ["private"]}),
+            encoding="utf-8",
+        )
+        (self.storage.silver_dir / f"{slug}.md").write_text(
+            '---\ntitle: "Secret Deal"\n---\n\n# Secret Deal\n\n## 📌 Resumo Executivo\nTop secret numbers.\n',
+            encoding="utf-8",
+        )
+
+        # Arquivo externo fora do acervo
+        outside = self.root / "outside-secret.md"
+        outside.write_text("# Outside\n\n## 📌 Resumo Executivo\nExternal secret content.\n", encoding="utf-8")
+
+        create_label("Private", color="red")
+        save_access_profile({
+            "id": "open-except-private",
+            "name": "All except private",
+            "mode": "all_except",
+            "allowed_labels": [],
+            "denied_labels": ["private"],
+            "include_unlabeled": True,
+        })
+
+        # 1) Path traversal ../silver/<slug> nunca pode pular bronze/metadata.json e vazar a nota negada
+        r_trav = self._run_cli("notes", f"../silver/{slug}", "--profile", "open-except-private", "--json")
+        self.assertNotEqual(r_trav.returncode, 0)
+        self.assertNotIn("Top secret numbers", r_trav.stdout + r_trav.stderr)
+
+        # 2) Caminho absoluto externo é recusado
+        outside_no_ext = str(outside.with_suffix(""))
+        r_abs = self._run_cli("notes", outside_no_ext, "--profile", "open-except-private", "--json")
+        self.assertNotEqual(r_abs.returncode, 0)
+        self.assertNotIn("External secret content", r_abs.stdout + r_abs.stderr)
+
+        # 3) storage.get_meeting valida slug estritamente
+        with self.assertRaises(ValueError):
+            self.storage.get_meeting(f"../silver/{slug}")
+        with self.assertRaises(ValueError):
+            self.storage.get_meeting(outside_no_ext)
+
+        # 4) Symlink em silver/ ou bronze/metadata.json é recusado sem seguir link
+        sym_silver = self.storage.silver_dir / "2026-01-16_1000_link-silver.md"
+        sym_silver.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            self.storage.get_meeting("2026-01-16_1000_link-silver")
+        r_sym = self._run_cli("notes", "2026-01-16_1000_link-silver", "--profile", "open-except-private", "--json")
+        self.assertNotEqual(r_sym.returncode, 0)
+        self.assertNotIn("External secret content", r_sym.stdout + r_sym.stderr)
+        recent_slugs = [n["slug"] for n in self.storage.list_recent_meetings(limit=20, profile_id="open-except-private")]
+        self.assertNotIn("2026-01-16_1000_link-silver", recent_slugs)
+        self.assertNotIn(slug, recent_slugs)
+
+        # 5) metadata.json corrompido com --profile ativo falha fechado em notes e library
+        corrupt_slug = "2026-01-17_1000_corrupt-meta"
+        (self.storage.bronze_dir / corrupt_slug).mkdir(parents=True, exist_ok=True)
+        (self.storage.bronze_dir / corrupt_slug / "metadata.json").write_text("{invalid json", encoding="utf-8")
+        (self.storage.silver_dir / f"{corrupt_slug}.md").write_text(
+            '---\ntitle: "Corrupt"\n---\n\n# Corrupt\n\n## 📌 Resumo Executivo\nMust stay blocked.\n',
+            encoding="utf-8",
+        )
+        r_corrupt_notes = self._run_cli("notes", corrupt_slug, "--profile", "open-except-private", "--json")
+        self.assertNotEqual(r_corrupt_notes.returncode, 0)
+        self.assertNotIn("Must stay blocked", r_corrupt_notes.stdout + r_corrupt_notes.stderr)
+        r_corrupt_lib = self._run_cli("library", corrupt_slug, "--profile", "open-except-private", "--json")
+        self.assertNotEqual(r_corrupt_lib.returncode, 0)
+        self.assertNotIn("Must stay blocked", r_corrupt_lib.stdout + r_corrupt_lib.stderr)
+
+    def test_p2_parse_frontmatter_labels_normalizes_case(self):
+        from castanha.labels import parse_frontmatter_labels
+        # Inline e bloco YAML com maiúsculas normalizam para lowercase e casam com --label
+        self.assertEqual(
+            parse_frontmatter_labels("---\ntitle: \"A\"\nlabels: [Clientes, VIP]\n---\nBody\n"),
+            ["clientes", "vip"],
+        )
+        self.assertEqual(
+            parse_frontmatter_labels('---\ntitle: "B"\nlabels:\n  - "Cliente-Alpha"\n  - "VIP"\n---\nBody\n'),
+            ["cliente-alpha", "vip"],
+        )
+
+        # Reunião somente com Silver (sem bronze/metadata.json) contendo labels em maiúsculas
+        slug = "2026-01-18_0900_mixed-case-silver"
+        (self.storage.silver_dir / f"{slug}.md").write_text(
+            '---\ntitle: "Mixed Case"\nlabels:\n  - "Clientes"\n---\n\n# Mixed Case\n',
+            encoding="utf-8",
+        )
+        lib = MeetingLibrary(self.storage)
+        listed_lib = lib.list(labels=["clientes"])
+        self.assertEqual([m["slug"] for m in listed_lib["meetings"]], [slug])
+        listed_notes = self.storage.list_recent_meetings(limit=20, labels=["clientes"])
+        self.assertEqual([n["slug"] for n in listed_notes], [slug])
+
 
 if __name__ == "__main__":
     unittest.main()

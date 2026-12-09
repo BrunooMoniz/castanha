@@ -154,8 +154,14 @@ class MeetingLibrary:
 
     def _entry(self, slug):
         warnings = []
-        meta = self._load(self.storage.bronze_dir, slug, 'metadata.json', warnings=warnings,
-                          label='Metadados', json_data=True) or {}
+        meta_error = False
+        try:
+            meta = _read(self.storage.bronze_dir, slug, 'metadata.json', json_data=True)
+        except (OSError, ValueError, UnicodeError):
+            warnings.append('Metadados: não foi possível ler o arquivo local.')
+            meta = None
+            meta_error = True
+        meta = meta or {}
         # O journal antecede a invalidação dos metadados. Um encerramento entre
         # essas duas escritas não pode expor os derivados antigos como válidos.
         from castanha.annotations import _directory
@@ -235,7 +241,7 @@ class MeetingLibrary:
                      if present['has_summary'] and delivery.get('status') not in ('ok', 'success', 'synced', 'disabled')
                      else 'Pendente' if pending else 'Concluída'),
                  'recordings_count': len(audio), 'warnings': warnings, **present}
-        return entry, meta, audio
+        return entry, meta, audio, meta_error
 
     def list(self, labels=None, profile_id=None):
         profile = None
@@ -265,12 +271,15 @@ class MeetingLibrary:
                             skipped += 1
         except (OSError, LibraryError) as exc:
             raise LibraryError('Não foi possível carregar o histórico. Os arquivos permanecem preservados.') from exc
-        meetings = [self._entry(slug)[0] for slug in slugs]
-        if profile is not None:
-            from castanha.labels import meeting_allowed
-            meetings = [m for m in meetings if meeting_allowed(m.get('labels', []), profile)]
-        if wanted_labels:
-            meetings = [m for m in meetings if wanted_labels.issubset(set(m.get('labels', [])))]
+        entries_with_err = [self._entry(slug) for slug in slugs]
+        meetings = []
+        for item, _meta, _audio, meta_error in entries_with_err:
+            if profile is not None:
+                if meta_error or not meeting_allowed(item.get('labels', []), profile):
+                    continue
+            if wanted_labels and not wanted_labels.issubset(set(item.get('labels', []))):
+                continue
+            meetings.append(item)
         meetings.sort(key=lambda item: (item['when'] or item['slug'], item['slug']), reverse=True)
         return {'status': 'ok', 'meetings': meetings,
                 'warnings': ([f'{skipped} entrada(s) com identificador inválido foram preservadas e não exibidas.'] if skipped else [])}
@@ -284,8 +293,8 @@ class MeetingLibrary:
                 profile = get_access_profile(profile_id)
             except AccessError as exc:
                 raise LibraryError(str(exc)) from exc
-        entry, meta, recordings = self._entry(slug)
-        if profile is not None and not meeting_allowed(entry.get('labels', []), profile):
+        entry, meta, recordings, meta_error = self._entry(slug)
+        if profile is not None and (meta_error or not meeting_allowed(entry.get('labels', []), profile)):
             raise LibraryError('Acesso negado pelo perfil configurado.')
         warnings = entry['warnings']
         silver = self._load(self.storage.silver_dir, slug + '.md', warnings=warnings, label='Resumo')

@@ -17,8 +17,17 @@ import uuid
 from typing import Any, Dict, List, Optional
 from castanha.config import get_state_dir, load_config
 from castanha.annotations import MANUAL_GUIDANCE
-from castanha.secure_io import (MAX_HTTP_ERROR_BYTES, read_bounded, read_json_bounded,
-                               ensure_private_dir, read_private_json, write_private_json)
+from castanha.secure_io import (
+    MAX_HTTP_ERROR_BYTES,
+    RedirectRefusedError,
+    ensure_private_dir,
+    read_bounded,
+    read_json_bounded,
+    read_private_json,
+    sanitize_secret_text,
+    urlopen_no_redirect,
+    write_private_json,
+)
 
 
 def _validate_llm_http_url(url: str, label: str = "URL de LLM") -> str:
@@ -28,8 +37,10 @@ def _validate_llm_http_url(url: str, label: str = "URL de LLM") -> str:
     if not clean or any(c in clean for c in "\r\n\x00"):
         raise LlmUnavailable(f"{label} inválida: use http:// ou https://")
     parsed = urllib.parse.urlparse(clean)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise LlmUnavailable(f"{label} inválida: use http:// ou https://")
+    if parsed.username is not None or parsed.password is not None:
+        raise LlmUnavailable(f"{label} não pode conter credenciais embutidas na URL")
     return clean.rstrip("/")
 
 
@@ -829,7 +840,7 @@ class MeetingSummarizer:
         for tentativa in range(1, LLM_ATTEMPTS + 1):
             espera = float(2 ** tentativa)
             try:
-                with urllib.request.urlopen(_build_req(use_json_mode), timeout=180) as resp:
+                with urlopen_no_redirect(_build_req(use_json_mode), timeout=180) as resp:
                     res = read_json_bounded(resp)
                     choice = res["choices"][0]
                     content = choice["message"]["content"]
@@ -840,18 +851,21 @@ class MeetingSummarizer:
                         )
                     self.last_provider = f"openai_compatible:{self.openai_model}"
                     return content if isinstance(content, str) else ""
+            except RedirectRefusedError as e:
+                raise LlmUnavailable("Redirect HTTP recusado por segurança no provedor OpenAI-compatible") from e
             except urllib.error.HTTPError as e:
                 corpo = ""
                 try:
                     corpo = read_bounded(e, max_bytes=MAX_HTTP_ERROR_BYTES).decode("utf-8", "replace")
                 except Exception:
                     pass
+                corpo_seguro = sanitize_secret_text(corpo, [self.openai_api_key])
                 if e.code == 400 and use_json_mode and not retried_without_json_mode:
                     use_json_mode = False
                     retried_without_json_mode = True
                     continue
                 if e.code == 413:
-                    raise LlmTooLarge(detail=corpo[:200])
+                    raise LlmTooLarge(detail=corpo_seguro[:200])
                 if e.code in (401, 403):
                     raise LlmUnavailable(f"chave do provedor OpenAI-compatible recusada (HTTP {e.code})")
                 if e.code in (408, 429) or e.code >= 500:
@@ -896,7 +910,7 @@ class MeetingSummarizer:
         for tentativa in range(1, LLM_ATTEMPTS + 1):
             espera = float(2 ** tentativa)
             try:
-                with urllib.request.urlopen(req, timeout=180) as resp:
+                with urlopen_no_redirect(req, timeout=180) as resp:
                     res = read_json_bounded(resp)
                     blocks = res.get("content")
                     if not isinstance(blocks, list):
@@ -907,14 +921,17 @@ class MeetingSummarizer:
                     )
                     self.last_provider = f"anthropic:{self.anthropic_model}"
                     return text
+            except RedirectRefusedError as e:
+                raise LlmUnavailable("Redirect HTTP recusado por segurança na Anthropic") from e
             except urllib.error.HTTPError as e:
                 corpo = ""
                 try:
                     corpo = read_bounded(e, max_bytes=MAX_HTTP_ERROR_BYTES).decode("utf-8", "replace")
                 except Exception:
                     pass
+                corpo_seguro = sanitize_secret_text(corpo, [self.anthropic_api_key])
                 if e.code == 413:
-                    raise LlmTooLarge(detail=corpo[:200])
+                    raise LlmTooLarge(detail=corpo_seguro[:200])
                 if e.code in (401, 403):
                     raise LlmUnavailable(f"chave da Anthropic recusada (HTTP {e.code})")
                 if e.code in (408, 429, 529) or e.code >= 500:
@@ -1027,14 +1044,15 @@ class MeetingSummarizer:
                     corpo = read_bounded(e, max_bytes=MAX_HTTP_ERROR_BYTES).decode("utf-8", "replace")
                 except Exception:
                     pass
+                corpo_seguro = sanitize_secret_text(corpo, [self.api_key])
                 if e.code == 413:
                     m = _LIMITE_RE.search(corpo)
                     limite = int(m.group(1)) if m else None
                     pedido = int(m.group(2)) if m else None
-                    raise LlmTooLarge(limite, pedido, corpo[:200])
+                    raise LlmTooLarge(limite, pedido, corpo_seguro[:200])
                 if e.code in (401, 403):
                     # Chave recusada: resumo fica pendente até a chave ser corrigida.
-                    print(f"[Castanha] Chave da LLM recusada: HTTP {e.code}: {corpo[:200]}", file=sys.stderr)
+                    print(f"[Castanha] Chave da LLM recusada: HTTP {e.code}: {corpo_seguro[:200]}", file=sys.stderr)
                     raise LlmUnavailable(f"chave da Groq recusada (HTTP {e.code})")
                 if e.code in (408, 429) or e.code >= 500:
                     if e.code == 429 and re.search(r"tokens per day|requests per day|\b(?:TPD|RPD)\b", corpo, re.I):
@@ -1047,7 +1065,7 @@ class MeetingSummarizer:
                     # 429 aqui é quase sempre a janela de um minuto do plano
                     # gratuito: o Retry-After diz quanto falta para ela abrir.
                     # O corpo vai só ao stderr; no painel entra linguagem de produto.
-                    print(f"[Castanha] LLM respondeu HTTP {e.code}: {corpo[:200]}", file=sys.stderr)
+                    print(f"[Castanha] LLM respondeu HTTP {e.code}: {corpo_seguro[:200]}", file=sys.stderr)
                     ultimo = ("cota da Groq esgotada (HTTP 429)" if e.code == 429
                               else f"Groq fora do ar (HTTP {e.code})")
                     ra = e.headers.get("Retry-After") if e.headers else None
@@ -1056,7 +1074,7 @@ class MeetingSummarizer:
                     except ValueError:
                         pass
                 else:
-                    print(f"[Castanha] Erro na chamada LLM: HTTP {e.code}: {corpo[:200]}", file=sys.stderr)
+                    print(f"[Castanha] Erro na chamada LLM: HTTP {e.code}: {corpo_seguro[:200]}", file=sys.stderr)
                     return ""
             except OSError as e:
                 print(f"[Castanha] Sem rede para a LLM: {e}", file=sys.stderr)

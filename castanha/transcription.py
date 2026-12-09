@@ -17,19 +17,28 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from castanha.config import load_config
-from castanha.secure_io import MAX_HTTP_ERROR_BYTES, read_bounded, read_json_bounded
+from castanha.secure_io import (
+    MAX_HTTP_ERROR_BYTES,
+    RedirectRefusedError,
+    read_bounded,
+    read_json_bounded,
+    sanitize_secret_text,
+    urlopen_no_redirect,
+)
 
 
 def _validate_http_url(url: str, label: str = "URL") -> str:
-    """Aceita somente URL http:// ou https:// com host explícito e sem caracteres de controle."""
+    """Aceita somente URL http:// ou https:// com host explícito, sem credenciais embutidas nem caracteres de controle."""
     if not isinstance(url, str):
         raise ValueError(f"{label} inválida: use http:// ou https://")
     clean = url.strip()
     if not clean or any(c in clean for c in "\r\n\x00"):
         raise ValueError(f"{label} inválida: use http:// ou https://")
     parsed = urllib.parse.urlparse(clean)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"{label} inválida: use http:// ou https://")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{label} não pode conter credenciais embutidas na URL")
     return clean.rstrip("/")
 
 
@@ -260,6 +269,7 @@ class GroqTranscriber(BaseTranscriber):
                     corpo = read_bounded(e, max_bytes=MAX_HTTP_ERROR_BYTES).decode("utf-8", "replace")[:300]
                 except Exception:
                     pass
+                corpo = sanitize_secret_text(corpo, [self.api_key])
                 if e.code in (408, 429) or e.code >= 500:
                     ultimo = RuntimeError(f"Groq HTTP {e.code}: {corpo}")
                     pedido = _retry_after_seconds(e)
@@ -275,7 +285,7 @@ class GroqTranscriber(BaseTranscriber):
             except (OSError, http.client.HTTPException, ValueError) as e:
                 # URLError, timeout de socket, conexão derrubada, resposta
                 # truncada (IncompleteRead) ou JSON pela metade.
-                ultimo = e
+                ultimo = RuntimeError(sanitize_secret_text(e, [self.api_key]))
             if tentativa < attempts:
                 espera = min(espera, GROQ_MAX_WAIT_SEC)
                 if self._esperado + espera > GROQ_MAX_TOTAL_WAIT_SEC:
@@ -467,7 +477,7 @@ class OpenAICompatibleTranscriber(BaseTranscriber):
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=180) as resp:
+        with urlopen_no_redirect(req, timeout=180) as resp:
             return read_json_bounded(resp)
 
     def _request_with_retry(self, file_path: Path, attempts: int = GROQ_ATTEMPTS_PER_CHUNK) -> Dict[str, Any]:
@@ -477,37 +487,43 @@ class OpenAICompatibleTranscriber(BaseTranscriber):
             espera = float(2 ** tentativa)
             try:
                 return self._request(file_path, response_format=response_format)
+            except RedirectRefusedError as e:
+                raise RuntimeError("Servidor de transcrição tentou redirecionar a requisição; bloqueado por segurança.") from e
             except urllib.error.HTTPError as e:
                 corpo = ""
                 try:
                     corpo = read_bounded(e, max_bytes=MAX_HTTP_ERROR_BYTES).decode("utf-8", "replace")[:300]
                 except Exception:
                     pass
+                corpo_seguro = sanitize_secret_text(corpo, [self.api_key])
                 if e.code == 400 and response_format == "verbose_json" and (
                     "response_format" in corpo.lower() or "verbose_json" in corpo.lower()
                 ):
                     response_format = "json"
                     try:
                         return self._request(file_path, response_format=response_format)
+                    except RedirectRefusedError as e2:
+                        raise RuntimeError("Servidor de transcrição tentou redirecionar a requisição; bloqueado por segurança.") from e2
                     except urllib.error.HTTPError as e2:
                         corpo2 = ""
                         try:
                             corpo2 = read_bounded(e2, max_bytes=MAX_HTTP_ERROR_BYTES).decode("utf-8", "replace")[:300]
                         except Exception:
                             pass
-                        raise RuntimeError(f"Servidor de transcrição recusou o áudio (HTTP {e2.code}): {corpo2}") from e2
+                        corpo2_seguro = sanitize_secret_text(corpo2, [self.api_key])
+                        raise RuntimeError(f"Servidor de transcrição recusou o áudio (HTTP {e2.code}): {corpo2_seguro}") from e2
                 if e.code in (408, 429) or e.code >= 500:
-                    ultimo = RuntimeError(f"Servidor de transcrição HTTP {e.code}: {corpo}")
+                    ultimo = RuntimeError(f"Servidor de transcrição HTTP {e.code}: {corpo_seguro}")
                     pedido = _retry_after_seconds(e)
                     if pedido and pedido > GROQ_MAX_WAIT_SEC:
                         raise RuntimeError(
-                            f"Servidor de transcrição pediu para esperar {int(pedido // 60)} min ({corpo})"
+                            f"Servidor de transcrição pediu para esperar {int(pedido // 60)} min ({corpo_seguro})"
                         ) from e
                     espera = pedido or espera
                 else:
-                    raise RuntimeError(f"Servidor de transcrição recusou o áudio (HTTP {e.code}): {corpo}") from e
+                    raise RuntimeError(f"Servidor de transcrição recusou o áudio (HTTP {e.code}): {corpo_seguro}") from e
             except (OSError, http.client.HTTPException, ValueError) as e:
-                ultimo = e
+                ultimo = RuntimeError(sanitize_secret_text(e, [self.api_key]))
             if tentativa < attempts:
                 espera = min(espera, GROQ_MAX_WAIT_SEC)
                 if self._esperado + espera > GROQ_MAX_TOTAL_WAIT_SEC:
@@ -1093,7 +1109,7 @@ def get_transcriber(estimated_duration_sec: float = 60.0) -> BaseTranscriber:
         )
     if provider != "vps_ssh":
         raise TranscriptionPending("Provedor não suportado; selecione um provedor válido nas configurações")
-    vps_host = t_cfg.get("vps_ssh_host", "zinom-vps")
+    vps_host = str(t_cfg.get("vps_ssh_host") or "").strip()
     if vps_host:
         return VpsSshTranscriber(vps_host, vps_contract(t_cfg))
     raise TranscriptionPending("Nenhum transcritor configurado; original preservado")

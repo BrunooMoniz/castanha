@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -17,10 +18,15 @@ from typing import Any, Dict, List, Optional
 from castanha.config import get_config_file, load_config, save_config
 from castanha.secure_io import (
     MAX_HTTP_ERROR_BYTES,
+    RedirectRefusedError,
     read_bounded,
     read_json_bounded,
     read_private_json,
+    sanitize_secret_text,
+    urlopen_no_redirect,
 )
+
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 
 VALID_TRANSCRIPTION_PROVIDERS = (
     "openai_compatible",
@@ -192,17 +198,38 @@ class SettingsError(ValueError):
 def _validate_url(value: Any, label: str, *, allow_empty: bool = False) -> str:
     if not isinstance(value, str):
         raise SettingsError(f"{label} deve ser texto.")
+    if any(c in value for c in "\r\n\x00"):
+        raise SettingsError(f"{label} contém caracteres inválidos.")
     clean = value.strip()
     if not clean:
         if allow_empty:
             return ""
         raise SettingsError(f"{label} não pode ficar vazia.")
-    if any(c in clean for c in "\r\n\x00"):
-        raise SettingsError(f"{label} contém caracteres inválidos.")
     parsed = urllib.parse.urlparse(clean)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise SettingsError(f"{label} inválida: use http:// ou https://.")
+    if parsed.username is not None or parsed.password is not None:
+        raise SettingsError(f"{label} não pode conter credenciais embutidas na URL.")
     return clean.rstrip("/")
+
+
+def _validate_text_field(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise SettingsError(f"Campo {field_name} deve ser texto.")
+    if any(c in value for c in "\r\n\x00"):
+        raise SettingsError(f"Campo {field_name} contém caracteres inválidos.")
+    return value.strip()
+
+
+def _validate_ssh_host(value: Any, label: str, *, allow_empty: bool = False) -> str:
+    clean = _validate_text_field(value, label)
+    if not clean:
+        if allow_empty:
+            return ""
+        raise SettingsError(f"{label} não informado.")
+    if not _SSH_HOST_RE.fullmatch(clean):
+        raise SettingsError(f"{label} inválido: use apenas alias ou host SSH seguro.")
+    return clean
 
 
 def _is_official_openai(url: str) -> bool:
@@ -220,11 +247,7 @@ def _is_official_anthropic(url: str) -> bool:
 
 
 def _sanitize_error(message: str, secrets: List[str]) -> str:
-    clean = str(message or "")
-    for secret in secrets:
-        if secret and len(secret) >= 4:
-            clean = clean.replace(secret, "<oculto>")
-    return clean
+    return sanitize_secret_text(message, secrets)
 
 
 def _apply_secret(target: Dict[str, Any], incoming: Dict[str, Any], field: str) -> None:
@@ -255,10 +278,24 @@ def _read_disk_config() -> tuple[Dict[str, Any], bool]:
     return {}, True
 
 
-def _transcription_ready(t_cfg: Dict[str, Any], config_exists: bool) -> bool:
+def _effective_transcription_provider(t_cfg: Dict[str, Any], raw_t: Dict[str, Any]) -> str:
+    if "provider" in raw_t and str(raw_t.get("provider") or "").strip():
+        return str(raw_t.get("provider") or "").strip().lower()
+    if str(raw_t.get("vps_ssh_host") or "").strip():
+        return "vps_ssh"
+    return "none"
+
+
+def _effective_llm_provider(l_cfg: Dict[str, Any], raw_l: Dict[str, Any]) -> str:
+    if "provider" in raw_l and str(raw_l.get("provider") or "").strip():
+        return str(raw_l.get("provider") or "").strip().lower()
+    return "none"
+
+
+def _transcription_ready(t_cfg: Dict[str, Any], config_exists: bool, raw_t: Optional[Dict[str, Any]] = None) -> bool:
     if not config_exists:
         return False
-    provider = str(t_cfg.get("provider") or "").strip().lower()
+    provider = _effective_transcription_provider(t_cfg, raw_t or {})
     if provider == "none":
         return False
     if provider == "mock":
@@ -296,10 +333,10 @@ def _transcription_ready(t_cfg: Dict[str, Any], config_exists: bool) -> bool:
     return False
 
 
-def _llm_ready(l_cfg: Dict[str, Any], config_exists: bool) -> bool:
+def _llm_ready(l_cfg: Dict[str, Any], config_exists: bool, raw_l: Optional[Dict[str, Any]] = None) -> bool:
     if not config_exists:
         return False
-    provider = str(l_cfg.get("provider") or "").strip().lower()
+    provider = _effective_llm_provider(l_cfg, raw_l or {})
     if provider == "none":
         return False
     if provider == "groq":
@@ -328,16 +365,26 @@ def _llm_ready(l_cfg: Dict[str, Any], config_exists: bool) -> bool:
     return False
 
 
-def setup_summary(cfg: Optional[Dict[str, Any]] = None, config_exists: Optional[bool] = None) -> Dict[str, Any]:
+def setup_summary(
+    cfg: Optional[Dict[str, Any]] = None,
+    config_exists: Optional[bool] = None,
+    raw_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Resumo leve do estado de configuração inicial (seguro para `castanha status --json`)."""
-    if config_exists is None:
-        config_exists = get_config_file().is_file()
+    if raw_cfg is None or config_exists is None:
+        disk_raw, disk_exists = _read_disk_config()
+        if raw_cfg is None:
+            raw_cfg = disk_raw
+        if config_exists is None:
+            config_exists = disk_exists
     if cfg is None:
         cfg = load_config()
     t_cfg = cfg.get("transcription") if isinstance(cfg.get("transcription"), dict) else {}
     l_cfg = cfg.get("llm") if isinstance(cfg.get("llm"), dict) else {}
-    t_ready = _transcription_ready(t_cfg, config_exists)
-    l_ready = _llm_ready(l_cfg, config_exists)
+    raw_t = raw_cfg.get("transcription") if isinstance(raw_cfg.get("transcription"), dict) else {}
+    raw_l = raw_cfg.get("llm") if isinstance(raw_cfg.get("llm"), dict) else {}
+    t_ready = _transcription_ready(t_cfg, bool(config_exists), raw_t=raw_t)
+    l_ready = _llm_ready(l_cfg, bool(config_exists), raw_l=raw_l)
     return {
         "transcription_ready": t_ready,
         "llm_ready": l_ready,
@@ -348,18 +395,28 @@ def setup_summary(cfg: Optional[Dict[str, Any]] = None, config_exists: Optional[
 
 def get_settings() -> Dict[str, Any]:
     """Devolve as configurações atuais mascaradas e os presets da comunidade."""
-    _raw, config_exists = _read_disk_config()
+    raw_cfg, config_exists = _read_disk_config()
     cfg = load_config()
     t_cfg = cfg.get("transcription") or {}
     l_cfg = cfg.get("llm") or {}
     z_cfg = cfg.get("zinom") or {}
+    raw_t = raw_cfg.get("transcription") if isinstance(raw_cfg.get("transcription"), dict) else {}
+    raw_l = raw_cfg.get("llm") if isinstance(raw_cfg.get("llm"), dict) else {}
+    raw_z = raw_cfg.get("zinom") if isinstance(raw_cfg.get("zinom"), dict) else {}
     cal_z = (cfg.get("calendar") or {}).get("zinom") or {}
     agents = cfg.get("agents") if isinstance(cfg.get("agents"), list) else []
+
+    if "endpoint" in raw_z:
+        zinom_endpoint = str(raw_z.get("endpoint") or "").strip()
+    elif bool(z_cfg.get("enabled", False)):
+        zinom_endpoint = str(z_cfg.get("endpoint") or "").strip()
+    else:
+        zinom_endpoint = ""
 
     return {
         "status": "ok",
         "transcription": {
-            "provider": str(t_cfg.get("provider") or "vps_ssh"),
+            "provider": _effective_transcription_provider(t_cfg, raw_t),
             "language": str(t_cfg.get("language") or "auto"),
             "openai_base_url": str(t_cfg.get("openai_base_url") or "https://api.openai.com/v1"),
             "openai_model": str(t_cfg.get("openai_model") or "whisper-1"),
@@ -379,7 +436,7 @@ def get_settings() -> Dict[str, Any]:
             "por_canal": bool(t_cfg.get("por_canal", False)),
         },
         "llm": {
-            "provider": str(l_cfg.get("provider") or "hermes_ssh"),
+            "provider": _effective_llm_provider(l_cfg, raw_l),
             "openai_base_url": str(l_cfg.get("openai_base_url") or "https://api.openai.com/v1"),
             "openai_model": str(l_cfg.get("openai_model") or "gpt-4o-mini"),
             "has_openai_api_key": bool(str(l_cfg.get("openai_api_key") or "").strip()),
@@ -395,13 +452,13 @@ def get_settings() -> Dict[str, Any]:
         "integrations": {
             "zinom": {
                 "enabled": bool(z_cfg.get("enabled", False)),
-                "endpoint": str(z_cfg.get("endpoint") or "https://zinom.ai/mcp"),
+                "endpoint": zinom_endpoint,
                 "has_token": bool(str(z_cfg.get("token") or "").strip() or str(z_cfg.get("token_file") or "").strip()),
                 "calendar_zinom_enabled": bool(cal_z.get("enabled", True)),
             },
             "agents_count": len(agents),
         },
-        "setup": setup_summary(cfg, config_exists=config_exists),
+        "setup": setup_summary(cfg, config_exists=config_exists, raw_cfg=raw_cfg),
         "presets": copy.deepcopy(COMMUNITY_PRESETS),
     }
 
@@ -452,13 +509,14 @@ def save_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
             "local_command",
             "local_model",
             "local_language",
-            "vps_ssh_host",
         ):
             if str_key in inc_t and inc_t[str_key] is not None:
-                val = inc_t[str_key]
-                if not isinstance(val, str):
-                    raise SettingsError(f"Campo transcription.{str_key} deve ser texto.")
-                cur_t[str_key] = val.strip()
+                cur_t[str_key] = _validate_text_field(inc_t[str_key], f"transcription.{str_key}")
+
+        if "vps_ssh_host" in inc_t and inc_t["vps_ssh_host"] is not None:
+            cur_t["vps_ssh_host"] = _validate_ssh_host(
+                inc_t["vps_ssh_host"], "transcription.vps_ssh_host", allow_empty=True
+            )
 
         if "por_canal" in inc_t:
             cur_t["por_canal"] = bool(inc_t["por_canal"])
@@ -484,12 +542,13 @@ def save_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
         if "anthropic_base_url" in inc_l:
             cur_l["anthropic_base_url"] = _validate_url(inc_l["anthropic_base_url"], "URL Anthropic")
 
-        for str_key in ("openai_model", "anthropic_model", "model", "fallback_provider", "hermes_ssh_host", "openclaw_ssh_host"):
+        for str_key in ("openai_model", "anthropic_model", "model", "fallback_provider"):
             if str_key in inc_l and inc_l[str_key] is not None:
-                val = inc_l[str_key]
-                if not isinstance(val, str):
-                    raise SettingsError(f"Campo llm.{str_key} deve ser texto.")
-                cur_l[str_key] = val.strip()
+                cur_l[str_key] = _validate_text_field(inc_l[str_key], f"llm.{str_key}")
+
+        for ssh_key in ("hermes_ssh_host", "openclaw_ssh_host"):
+            if ssh_key in inc_l and inc_l[ssh_key] is not None:
+                cur_l[ssh_key] = _validate_ssh_host(inc_l[ssh_key], f"llm.{ssh_key}", allow_empty=True)
 
         for secret_key in ("openai_api_key", "anthropic_api_key", "api_key"):
             _apply_secret(cur_l, inc_l, secret_key)
@@ -507,7 +566,11 @@ def save_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
         if "enabled" in inc_zinom:
             cur_z["enabled"] = bool(inc_zinom["enabled"])
         if "endpoint" in inc_zinom:
-            cur_z["endpoint"] = _validate_url(inc_zinom["endpoint"], "Endpoint Zinom")
+            cur_z["endpoint"] = _validate_url(
+                inc_zinom["endpoint"],
+                "Endpoint Zinom",
+                allow_empty=not bool(cur_z.get("enabled", False)),
+            )
         _apply_secret(cur_z, inc_zinom, "token")
         updated["zinom"] = cur_z
 
@@ -529,8 +592,10 @@ def _http_get_models(url: str, headers: Dict[str, str], secrets: List[str]) -> D
         method="GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urlopen_no_redirect(req, timeout=8) as resp:
             data = read_json_bounded(resp)
+    except RedirectRefusedError:
+        return {"status": "error", "ok": False, "message": "Redirect HTTP recusado por segurança.", "models": []}
     except urllib.error.HTTPError as e:
         corpo = ""
         try:
@@ -568,12 +633,13 @@ def _models_endpoint(base_url: str) -> str:
 
 
 def _test_ssh_host(host: str) -> Dict[str, Any]:
-    host = str(host or "").strip()
-    if not host:
-        return {"status": "error", "ok": False, "message": "Host SSH não informado.", "models": []}
+    try:
+        clean_host = _validate_ssh_host(host, "Host SSH", allow_empty=False)
+    except SettingsError as exc:
+        return {"status": "error", "ok": False, "message": str(exc), "models": []}
     try:
         res = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, "true"],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", clean_host, "true"],
             capture_output=True,
             text=True,
             timeout=8,
@@ -581,8 +647,8 @@ def _test_ssh_host(host: str) -> Dict[str, Any]:
     except (subprocess.TimeoutExpired, OSError) as exc:
         return {"status": "error", "ok": False, "message": f"Falha ao conectar via SSH: {exc.__class__.__name__}", "models": []}
     if res.returncode == 0:
-        return {"status": "ok", "ok": True, "message": f"SSH acessível em {host}.", "models": []}
-    return {"status": "error", "ok": False, "message": f"SSH falhou em {host} (código {res.returncode}).", "models": []}
+        return {"status": "ok", "ok": True, "message": f"SSH acessível em {clean_host}.", "models": []}
+    return {"status": "error", "ok": False, "message": f"SSH falhou em {clean_host} (código {res.returncode}).", "models": []}
 
 
 def test_connection(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -610,6 +676,8 @@ def test_connection(payload: Dict[str, Any]) -> Dict[str, Any]:
         if k in secret_fields or k.startswith("clear_"):
             continue
         if v is not None:
+            if isinstance(v, str) and any(c in v for c in "\r\n\x00"):
+                return {"status": "error", "ok": False, "message": f"Campo {k} contém caracteres inválidos.", "models": []}
             cur[k] = v
     try:
         for sk in secret_fields:
@@ -655,9 +723,11 @@ def test_connection(payload: Dict[str, Any]) -> Dict[str, Any]:
                 method="GET",
             )
             try:
-                with urllib.request.urlopen(req, timeout=8) as resp:
+                with urlopen_no_redirect(req, timeout=8) as resp:
                     read_json_bounded(resp)
                 return {"status": "ok", "ok": True, "message": "Conexão com Deepgram verificada.", "models": []}
+            except RedirectRefusedError:
+                return {"status": "error", "ok": False, "message": "Redirect HTTP recusado por segurança.", "models": []}
             except urllib.error.HTTPError as e:
                 return {"status": "error", "ok": False, "message": f"Deepgram recusou a conexão (HTTP {e.code}).", "models": []}
             except (OSError, ValueError) as e:

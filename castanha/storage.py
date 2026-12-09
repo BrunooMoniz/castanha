@@ -1,18 +1,89 @@
 """Gerenciamento de armazenamento nas camadas Bronze, Silver e Gold."""
 
+import errno
 import json
 import hashlib
+import os
 import re
 import shutil
+import stat
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from castanha.config import load_config
 from castanha.durability import atomic_write, write_json
 from castanha.i18n import t
 
 AUDIO_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".opus", ".flac", ".aac"}
+MAX_MEETING_FILE_BYTES = 8 * 1024 * 1024
+
+
+def _validate_slug(slug: Any) -> str:
+    """Valida um identificador de reunião como componente único seguro (sem path traversal)."""
+    if (not isinstance(slug, str) or not slug or slug.startswith(".") or len(slug) > 255
+            or "/" in slug or "\\" in slug or "\x00" in slug):
+        raise ValueError("Identificador de reunião inválido.")
+    return slug
+
+
+def _open_regular_under(root: Path, *parts: str) -> int:
+    """Abre um arquivo regular dentro de `root` percorrendo por descritores sem seguir symlinks."""
+    if not parts:
+        raise ValueError("Caminho de arquivo vazio.")
+    for part in parts:
+        _validate_slug(part)
+    root_resolved = Path(root).resolve()
+    try:
+        fd = os.open(root_resolved, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        raise
+    try:
+        for index, part in enumerate(parts):
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            if index < len(parts) - 1:
+                flags |= os.O_DIRECTORY
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError("Caminho de reunião inválido ou symlink recusado.") from exc
+                raise
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Arquivo de reunião inválido ou não regular.")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_regular_under(
+    root: Path,
+    *parts: str,
+    max_bytes: int = MAX_MEETING_FILE_BYTES,
+    truncate: bool = False,
+) -> Optional[str]:
+    """Lê texto UTF-8 de um arquivo regular dentro de `root` sem seguir symlinks."""
+    try:
+        fd = _open_regular_under(root, *parts)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not truncate and info.st_size > max_bytes:
+            raise ValueError("Arquivo de reunião excede o limite de leitura.")
+        with os.fdopen(fd, "rb") as handle:
+            fd = None
+            raw = handle.read(max_bytes if truncate else max_bytes + 1)
+        if not truncate and len(raw) > max_bytes:
+            raise ValueError("Arquivo de reunião excede o limite de leitura.")
+        return raw.decode("utf-8", "replace")
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 def format_bytes(size: int) -> str:
     """Formata tamanho de arquivo em formato legível (KB, MB, GB)."""
@@ -391,8 +462,11 @@ class MeetingStorage:
         }
 
     def _slug_seguro(self, slug: str) -> bool:
-        return bool(slug) and isinstance(slug, str) and slug not in (".", "..") \
-            and "/" not in slug and "\\" not in slug
+        try:
+            _validate_slug(slug)
+            return True
+        except ValueError:
+            return False
 
     def rename_meeting(self, slug: str, novo_titulo: str) -> Dict[str, Any]:
         """Troca o título de exibição da reunião. O slug é a identidade e não muda.
@@ -544,17 +618,18 @@ class MeetingStorage:
                              can_retry=False, retry_stage="")
         return projected
 
-    def _meeting_labels(self, meta: Dict[str, Any], silver_file: Path) -> List[str]:
+    def _meeting_labels(self, meta: Dict[str, Any], silver_file: Path, slug: Optional[str] = None) -> List[str]:
         raw = meta.get("labels")
         if isinstance(raw, list):
             return sorted({str(x).strip().lower() for x in raw if isinstance(x, str) and x.strip()})
-        if silver_file.exists():
-            try:
-                from castanha.labels import parse_frontmatter_labels
-                with open(silver_file, "r", encoding="utf-8", errors="replace") as handle:
-                    return parse_frontmatter_labels(handle.read(16384))
-            except OSError:
-                return []
+        resolved_slug = _validate_slug(slug if slug is not None else silver_file.stem)
+        expected_silver = self.silver_dir / f"{resolved_slug}.md"
+        if silver_file.parent.resolve() != self.silver_dir.resolve() or silver_file.name != expected_silver.name:
+            raise ValueError("Caminho de nota Silver fora do diretório esperado.")
+        head = _read_regular_under(self.silver_dir, f"{resolved_slug}.md", max_bytes=16384, truncate=True)
+        if head is not None:
+            from castanha.labels import parse_frontmatter_labels
+            return parse_frontmatter_labels(head)
         return []
 
     def list_recent_meetings(
@@ -574,22 +649,31 @@ class MeetingStorage:
         }
         slugs = set()
         if self.silver_dir.exists():
-            for f in self.silver_dir.glob("*.md"):
-                slugs.add(f.stem)
+            with os.scandir(self.silver_dir) as entries:
+                for entry in entries:
+                    if entry.name.startswith(".") or not entry.name.endswith(".md"):
+                        continue
+                    if entry.is_file(follow_symlinks=False):
+                        stem = Path(entry.name).stem
+                        if self._slug_seguro(stem):
+                            slugs.add(stem)
         if self.bronze_dir.exists():
-            for d in self.bronze_dir.iterdir():
-                if d.is_dir() and not d.name.startswith("."):
-                    slugs.add(d.name)
+            with os.scandir(self.bronze_dir) as entries:
+                for entry in entries:
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.is_dir(follow_symlinks=False) and self._slug_seguro(entry.name):
+                        slugs.add(entry.name)
 
         if not slugs:
             return results
 
         def _get_mtime(s: str) -> float:
             sf = self.silver_dir / f"{s}.md"
-            if sf.exists():
+            if sf.exists() and not sf.is_symlink():
                 return sf.stat().st_mtime
             bd = self.bronze_dir / s
-            if bd.exists():
+            if bd.exists() and not bd.is_symlink():
                 return bd.stat().st_mtime
             return 0.0
 
@@ -598,15 +682,27 @@ class MeetingStorage:
         for slug in sorted_slugs:
             if len(results) >= limit:
                 break
-            meta = self._read_bronze_metadata(slug)
+            try:
+                meta, meta_unreadable = self._read_bronze_metadata_checked(slug)
+            except ValueError:
+                continue
+            if profile is not None and meta_unreadable:
+                continue
             silver_file = self.silver_dir / f"{slug}.md"
-            meeting_labels = self._meeting_labels(meta, silver_file)
+            try:
+                meeting_labels = self._meeting_labels(meta, silver_file, slug=slug)
+            except ValueError:
+                continue
             if profile is not None and not meeting_allowed(meeting_labels, profile):
                 continue
             if wanted_labels and not wanted_labels.issubset(set(meeting_labels)):
                 continue
             transcript_file = self.bronze_dir / slug / "transcript_raw.txt"
-            has_transcript = transcript_file.exists() and transcript_file.stat().st_size > 0
+            has_transcript = (
+                transcript_file.exists()
+                and not transcript_file.is_symlink()
+                and transcript_file.stat().st_size > 0
+            )
             gold_file = self.gold_dir / f"{slug}.json"
 
             cal_evt = meta.get("calendar_event") or {}
@@ -614,11 +710,12 @@ class MeetingStorage:
             recordings = self.list_meeting_recordings(slug)
 
             summary_preview = ""
-            if silver_file.exists():
-                try:
-                    summary_preview = _extract_summary_preview(silver_file.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
+            try:
+                silver_text = _read_regular_under(self.silver_dir, f"{slug}.md")
+                if silver_text is not None:
+                    summary_preview = _extract_summary_preview(silver_text)
+            except (ValueError, OSError):
+                pass
 
             provider = meta.get("transcription_provider") or ""
             error = meta.get("transcription_error") or ""
@@ -659,15 +756,24 @@ class MeetingStorage:
             }))
         return results
 
-    def get_meeting(self, slug: str) -> Optional[Dict[str, Any]]:
+    def get_meeting(self, slug: str, *, fail_closed_on_metadata_error: bool = False) -> Optional[Dict[str, Any]]:
         """Busca os detalhes completos de uma reunião pelo seu slug."""
+        slug = _validate_slug(slug)
         silver_file = self.silver_dir / f"{slug}.md"
         bronze_dir = self.bronze_dir / slug
+        if silver_file.is_symlink() or bronze_dir.is_symlink():
+            raise ValueError("Caminho de reunião inválido ou symlink recusado.")
         if not silver_file.exists() and not bronze_dir.exists():
             return None
-        meta = self._read_bronze_metadata(slug)
+        meta, meta_unreadable = self._read_bronze_metadata_checked(slug)
+        if fail_closed_on_metadata_error and meta_unreadable:
+            raise ValueError("Metadados da reunião ilegíveis; acesso recusado pelo perfil.")
         transcript_file = bronze_dir / "transcript_raw.txt"
-        has_transcript = transcript_file.exists() and transcript_file.stat().st_size > 0
+        has_transcript = (
+            transcript_file.exists()
+            and not transcript_file.is_symlink()
+            and transcript_file.stat().st_size > 0
+        )
         gold_file = self.gold_dir / f"{slug}.json"
 
         cal_evt = meta.get("calendar_event") or {}
@@ -675,16 +781,14 @@ class MeetingStorage:
         recordings = self.list_meeting_recordings(slug)
 
         summary_preview = ""
-        if silver_file.exists():
-            try:
-                summary_preview = _extract_summary_preview(silver_file.read_text(encoding="utf-8"))
-            except Exception:
-                pass
+        silver_text = _read_regular_under(self.silver_dir, f"{slug}.md")
+        if silver_text is not None:
+            summary_preview = _extract_summary_preview(silver_text)
 
         provider = meta.get("transcription_provider") or ""
         error = meta.get("transcription_error") or ""
         can_retry = _pode_reprocessar(recordings, has_transcript, meta)
-        meeting_labels = self._meeting_labels(meta, silver_file)
+        meeting_labels = self._meeting_labels(meta, silver_file, slug=slug)
 
         return self._project_exclusion_read(slug, {
             "slug": slug,
@@ -757,9 +861,19 @@ class MeetingStorage:
         }
         write_json(arquivo, metadata)
 
-    def _read_bronze_metadata(self, slug: str) -> Dict[str, Any]:
-        arquivo = self.bronze_dir / slug / "metadata.json"
+    def _read_bronze_metadata_checked(self, slug: str) -> Tuple[Dict[str, Any], bool]:
+        slug = _validate_slug(slug)
+        raw_text = _read_regular_under(self.bronze_dir, slug, "metadata.json")
+        if raw_text is None:
+            return {}, False
         try:
-            return json.loads(arquivo.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
+            data = json.loads(raw_text)
+        except ValueError:
+            return {}, True
+        if not isinstance(data, dict):
+            return {}, True
+        return data, False
+
+    def _read_bronze_metadata(self, slug: str) -> Dict[str, Any]:
+        meta, _ = self._read_bronze_metadata_checked(slug)
+        return meta
